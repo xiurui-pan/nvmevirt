@@ -409,7 +409,24 @@ static struct pci_bus *__create_pci_bus(void)
 		dev->irq = nvmev_vdev->pcihdr->intr.iline;
 		__dump_pci_dev(dev);
 
-		__init_nvme_ctrl_regs(dev);
+		if (nvmev_vdev->memmap_allocated) {
+			/* Assign BAR resource manually */
+			res->start = nvmev_vdev->config.memmap_start;
+			res->end = nvmev_vdev->config.memmap_start + nvmev_vdev->config.memmap_size - 1;
+			res->flags = IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_MEM_64;
+
+			nvmev_vdev->bar = nvmev_vdev->memmap_alloc;
+			memset(nvmev_vdev->bar, 0x0, PAGE_SIZE * 2);
+			nvmev_vdev->dbs = ((void *)nvmev_vdev->bar) + PAGE_SIZE;
+			nvmev_vdev->msix_table = ((void *)nvmev_vdev->bar) + PAGE_SIZE * 2;
+			memset(nvmev_vdev->msix_table, 0x00, NR_MAX_IO_QUEUE * PCI_MSIX_ENTRY_SIZE);
+		} else {
+			__init_nvme_ctrl_regs(dev);
+			nvmev_vdev->msix_table =
+				memremap(pci_resource_start(nvmev_vdev->pdev, 0) + PAGE_SIZE * 2,
+					 NR_MAX_IO_QUEUE * PCI_MSIX_ENTRY_SIZE, MEMREMAP_WT);
+			memset(nvmev_vdev->msix_table, 0x00, NR_MAX_IO_QUEUE * PCI_MSIX_ENTRY_SIZE);
+		}
 
 		nvmev_vdev->old_dbs = kzalloc(PAGE_SIZE, GFP_KERNEL);
 		BUG_ON(!nvmev_vdev->old_dbs && "allocating old DBs memory");
@@ -418,11 +435,6 @@ static struct pci_bus *__create_pci_bus(void)
 		nvmev_vdev->old_bar = kzalloc(PAGE_SIZE, GFP_KERNEL);
 		BUG_ON(!nvmev_vdev->old_bar && "allocating old BAR memory");
 		memcpy(nvmev_vdev->old_bar, nvmev_vdev->bar, sizeof(*nvmev_vdev->old_bar));
-
-		nvmev_vdev->msix_table =
-			memremap(pci_resource_start(nvmev_vdev->pdev, 0) + PAGE_SIZE * 2,
-				 NR_MAX_IO_QUEUE * PCI_MSIX_ENTRY_SIZE, MEMREMAP_WT);
-		memset(nvmev_vdev->msix_table, 0x00, NR_MAX_IO_QUEUE * PCI_MSIX_ENTRY_SIZE);
 	}
 
 	NVMEV_INFO("Virtual PCI bus created (node %d)\n", nvmev_pci_sysdata.node);
@@ -450,10 +462,10 @@ struct nvmev_dev *VDEV_INIT(void)
 
 void VDEV_FINALIZE(struct nvmev_dev *nvmev_vdev)
 {
-	if (nvmev_vdev->msix_table)
+	if (nvmev_vdev->msix_table && !nvmev_vdev->memmap_allocated)
 		memunmap(nvmev_vdev->msix_table);
 
-	if (nvmev_vdev->bar)
+	if (nvmev_vdev->bar && !nvmev_vdev->memmap_allocated)
 		memunmap(nvmev_vdev->bar);
 
 	if (nvmev_vdev->old_bar)

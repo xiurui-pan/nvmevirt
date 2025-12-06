@@ -8,6 +8,7 @@
 
 #include "nvmev.h"
 #include "dma.h"
+#include "csd_engine.h"
 
 #if (SUPPORTED_SSD_TYPE(CONV) || SUPPORTED_SSD_TYPE(ZNS))
 #include "ssd.h"
@@ -21,6 +22,7 @@ struct buffer;
 #define cq_entry(entry_id) cq->cq[CQ_ENTRY_TO_PAGE_NUM(entry_id)][CQ_ENTRY_TO_PAGE_OFFSET(entry_id)]
 
 extern bool io_using_dma;
+/* DEFAULT_IO_WORKERS now defined in nvmev.h */
 
 static inline unsigned int __get_io_worker(int sqid)
 {
@@ -341,6 +343,9 @@ static void __enqueue_io_req(int sqid, int cqid, int sq_entry, unsigned long lon
 	w->nsecs_enqueue = local_clock();
 	w->nsecs_target = ret->nsecs_target;
 	w->status = ret->status;
+	w->result0 = ret->result0;
+	w->result1 = ret->result1;
+	w->skip_data_copy = ret->skip_copy;
 	w->is_completed = false;
 	w->is_copied = false;
 	w->prev = -1;
@@ -374,6 +379,10 @@ void schedule_internal_operation(int sqid, unsigned long long nsecs_target,
 	w->nsecs_target = nsecs_target;
 	w->is_completed = false;
 	w->is_copied = true;
+	w->skip_data_copy = true;
+	w->status = NVME_SC_SUCCESS;
+	w->result0 = 0;
+	w->result1 = 0;
 	w->prev = -1;
 	w->next = -1;
 
@@ -456,6 +465,9 @@ static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 	struct nvmev_result ret = {
 		.nsecs_target = nsecs_start,
 		.status = NVME_SC_SUCCESS,
+		.result0 = 0,
+		.result1 = 0,
+		.skip_copy = false,
 	};
 
 #ifdef PERF_DEBUG
@@ -469,9 +481,15 @@ static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 	static unsigned long long counter = 0;
 #endif
 
-	if (!ns->proc_io_cmd(ns, &req, &ret))
+	if (cmd->common.opcode >= 0xC0) {
+		if (!nvmev_csd_handle_cmd(nvmev_vdev, &req, &ret))
+			return false;
+		*io_size = 0;
+	} else if (!ns->proc_io_cmd(ns, &req, &ret)) {
 		return false;
-	*io_size = __cmd_io_size(&sq_entry(sq_entry).rw);
+	} else {
+		*io_size = __cmd_io_size(&sq_entry(sq_entry).rw);
+	}
 
 #ifdef PERF_DEBUG
 	prev_clock2 = local_clock();
@@ -633,7 +651,10 @@ static int nvmev_io_worker(void *data)
 #ifdef PERF_DEBUG
 				w->nsecs_copy_start = local_clock() + delta;
 #endif
-				if (w->is_internal) {
+				if (w->skip_data_copy) {
+					/* Vendor/CSD commands bypass data movement */
+					w->is_copied = true;
+				} else if (w->is_internal) {
 					;
 				} else if (io_using_dma) {
 					__do_perform_io_using_dma(w->sqid, w->sq_entry);

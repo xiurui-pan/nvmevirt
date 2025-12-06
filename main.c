@@ -9,7 +9,10 @@
 #include <linux/seq_file.h>
 #include <linux/delay.h>
 #include <linux/uaccess.h>
+#include <linux/string.h>
 #include <linux/version.h>
+#include <linux/vmalloc.h>
+#include <linux/mm.h>
 
 #ifdef CONFIG_X86
 #include <asm/e820/types.h>
@@ -22,6 +25,8 @@
 #include "simple_ftl.h"
 #include "kv_ftl.h"
 #include "dma.h"
+#include "wop_host_ctrl.h"
+#include "csd_engine.h"
 
 /****************************************************************
  * Memory Layout
@@ -58,6 +63,9 @@ struct nvmev_dev *nvmev_vdev = NULL;
 
 static unsigned long memmap_start = 0;
 static unsigned long memmap_size = 0;
+static void *memmap_alloc;
+static bool memmap_allocated;
+static unsigned long memmap_alloc_size;
 
 static unsigned int read_time = 1;
 static unsigned int read_delay = 1;
@@ -69,6 +77,10 @@ static unsigned int write_trailing = 0;
 
 static unsigned int nr_io_units = 8;
 static unsigned int io_unit_shift = 12;
+static char *profile_name;
+static char *profile_overrides;
+extern unsigned int nvmev_nand_4kb_lat_override;
+extern unsigned int nvmev_fw_4kb_lat_override;
 
 static char *cpus;
 static unsigned int debug = 0;
@@ -97,6 +109,10 @@ module_param(read_delay, uint, 0644);
 MODULE_PARM_DESC(read_delay, "Read delay in nanoseconds");
 module_param(read_trailing, uint, 0644);
 MODULE_PARM_DESC(read_trailing, "Read trailing in nanoseconds");
+module_param_named(nand_4kb_lat, nvmev_nand_4kb_lat_override, uint, 0644);
+MODULE_PARM_DESC(nand_4kb_lat, "Override NAND 4KB read latency (ns) for conv_ftl; 0 uses default");
+module_param_named(fw_4kb_lat, nvmev_fw_4kb_lat_override, uint, 0644);
+MODULE_PARM_DESC(fw_4kb_lat, "Override FW 4KB read path latency (ns) for conv_ftl; 0 uses default");
 module_param(write_time, uint, 0644);
 MODULE_PARM_DESC(write_time, "Write time in nanoseconds");
 module_param(write_delay, uint, 0644);
@@ -107,9 +123,23 @@ module_param(nr_io_units, uint, 0444);
 MODULE_PARM_DESC(nr_io_units, "Number of I/O units that operate in parallel");
 module_param(io_unit_shift, uint, 0444);
 MODULE_PARM_DESC(io_unit_shift, "Size of each I/O unit (2^)");
+module_param(profile_name, charp, 0444);
+MODULE_PARM_DESC(profile_name, "Predefined device profile (e.g., d7p5510)");
+module_param(profile_overrides, charp, 0444);
+MODULE_PARM_DESC(profile_overrides, "Comma-separated overrides: rd=,rt=,rtail=,wd=,wt=,wtail=,units=,shift=");
 module_param(cpus, charp, 0444);
 MODULE_PARM_DESC(cpus, "CPU list for process, completion(int.) threads, Seperated by Comma(,)");
 module_param(debug, uint, 0644);
+
+static char *host_ctrl_socket_path;
+module_param(host_ctrl_socket_path, charp, 0444);
+MODULE_PARM_DESC(host_ctrl_socket_path,
+	"UNIX socket path for WoP host control bridge");
+
+static unsigned int host_ctrl_ring_capacity = 16;
+module_param(host_ctrl_ring_capacity, uint, 0444);
+MODULE_PARM_DESC(host_ctrl_ring_capacity,
+	"WoP host control descriptor ring capacity");
 
 // Returns true if an event is processed
 static bool nvmev_proc_dbs(void)
@@ -237,11 +267,6 @@ static int __validate_configs_arch(void)
 
 static int __validate_configs(void)
 {
-	if (!memmap_start) {
-		NVMEV_ERROR("[memmap_start] should be specified\n");
-		return -EINVAL;
-	}
-
 	if (!memmap_size) {
 		NVMEV_ERROR("[memmap_size] should be specified\n");
 		return -EINVAL;
@@ -250,7 +275,8 @@ static int __validate_configs(void)
 		return -EINVAL;
 	}
 
-	if (__validate_configs_arch()) {
+	/* memmap_start == 0: we'll allocate contiguous memory; skip E820 check */
+	if (memmap_start && __validate_configs_arch()) {
 		return -EPERM;
 	}
 
@@ -268,6 +294,115 @@ static int __validate_configs(void)
 	}
 
 	return 0;
+}
+
+struct nvmev_profile_entry {
+	const char *name;
+	unsigned int read_delay;
+	unsigned int read_time;
+	unsigned int read_trailing;
+	unsigned int write_delay;
+	unsigned int write_time;
+	unsigned int write_trailing;
+	unsigned int nr_io_units;
+	unsigned int io_unit_shift;
+};
+
+/* Approximate profile: Intel D7-P5510 3.84TB (SSDPF2KX038TZ)
+ * Seq R 6.5 GB/s (~630 ns per 4KiB), Seq W 3.4 GB/s (~1200 ns per 4KiB)
+ * Tail terms reflect typical single-queue latency (82 us read, 15 us write)
+ */
+static const struct nvmev_profile_entry nvmev_profiles[] = {
+	{
+		.name = "d7p5510",
+		.read_delay = 2000,
+		.read_time = 630,
+		.read_trailing = 80000,
+		.write_delay = 2000,
+		.write_time = 1200,
+		.write_trailing = 13000,
+		.nr_io_units = 8,
+		.io_unit_shift = 12,
+	},
+};
+
+static bool nvmev_apply_profile(const char *name)
+{
+	int i;
+	if (!name || !name[0])
+		return false;
+	for (i = 0; i < ARRAY_SIZE(nvmev_profiles); ++i) {
+		if (strcmp(name, nvmev_profiles[i].name) == 0) {
+			read_delay = nvmev_profiles[i].read_delay;
+			read_time = nvmev_profiles[i].read_time;
+			read_trailing = nvmev_profiles[i].read_trailing;
+			write_delay = nvmev_profiles[i].write_delay;
+			write_time = nvmev_profiles[i].write_time;
+			write_trailing = nvmev_profiles[i].write_trailing;
+			nr_io_units = nvmev_profiles[i].nr_io_units;
+			io_unit_shift = nvmev_profiles[i].io_unit_shift;
+			NVMEV_INFO("Applied profile %s (io_units=%u shift=%u, rd %u+%u+%u ns, wr %u+%u+%u ns)\n",
+				   name, nr_io_units, io_unit_shift,
+				   read_delay, read_time, read_trailing,
+				   write_delay, write_time, write_trailing);
+			return true;
+		}
+	}
+	NVMEV_ERROR("Unknown profile %s (ignored)\n", name);
+	return false;
+}
+
+static void nvmev_apply_profile_overrides(const char *cfg)
+{
+	char *copy, *tok, *val;
+	if (!cfg || !cfg[0])
+		return;
+
+	copy = kstrdup(cfg, GFP_KERNEL);
+	if (!copy)
+		return;
+
+	for (tok = strsep(&copy, ","); tok; tok = strsep(&copy, ",")) {
+		if (!tok[0])
+			continue;
+		val = strchr(tok, '=');
+		if (!val)
+			continue;
+		*val++ = '\0';
+		if (!val[0])
+			continue;
+
+		if (!strcmp(tok, "rd")) {
+			if (kstrtouint(val, 0, &read_delay))
+				continue;
+		} else if (!strcmp(tok, "rt")) {
+			if (kstrtouint(val, 0, &read_time))
+				continue;
+		} else if (!strcmp(tok, "rtail")) {
+			if (kstrtouint(val, 0, &read_trailing))
+				continue;
+		} else if (!strcmp(tok, "wd")) {
+			if (kstrtouint(val, 0, &write_delay))
+				continue;
+		} else if (!strcmp(tok, "wt")) {
+			if (kstrtouint(val, 0, &write_time))
+				continue;
+		} else if (!strcmp(tok, "wtail")) {
+			if (kstrtouint(val, 0, &write_trailing))
+				continue;
+		} else if (!strcmp(tok, "units")) {
+			if (kstrtouint(val, 0, &nr_io_units))
+				continue;
+		} else if (!strcmp(tok, "shift")) {
+			if (kstrtouint(val, 0, &io_unit_shift))
+				continue;
+		}
+	}
+
+	NVMEV_INFO("Applied profile overrides rd=%u rt=%u rtail=%u wd=%u wt=%u wtail=%u units=%u shift=%u\n",
+		   read_delay, read_time, read_trailing,
+		   write_delay, write_time, write_trailing,
+		   nr_io_units, io_unit_shift);
 }
 
 static void __print_perf_configs(void)
@@ -434,11 +569,14 @@ static void NVMEV_STORAGE_INIT(struct nvmev_dev *nvmev_vdev)
 	nvmev_vdev->io_unit_stat = kzalloc(
 		sizeof(*nvmev_vdev->io_unit_stat) * nvmev_vdev->config.nr_io_units, GFP_KERNEL);
 
-	nvmev_vdev->storage_mapped = memremap(nvmev_vdev->config.storage_start,
+	if (nvmev_vdev->memmap_allocated) {
+		nvmev_vdev->storage_mapped = nvmev_vdev->memmap_alloc + MB(1);
+	} else {
+		nvmev_vdev->storage_mapped = memremap(nvmev_vdev->config.storage_start,
 					      nvmev_vdev->config.storage_size, MEMREMAP_WB);
-
-	if (nvmev_vdev->storage_mapped == NULL)
-		NVMEV_ERROR("Failed to map storage memory.\n");
+		if (nvmev_vdev->storage_mapped == NULL)
+			NVMEV_ERROR("Failed to map storage memory.\n");
+	}
 
 	nvmev_vdev->proc_root = proc_mkdir("nvmev", NULL);
 	nvmev_vdev->proc_read_times =
@@ -461,11 +599,21 @@ static void NVMEV_STORAGE_FINAL(struct nvmev_dev *nvmev_vdev)
 
 	remove_proc_entry("nvmev", NULL);
 
-	if (nvmev_vdev->storage_mapped)
-		memunmap(nvmev_vdev->storage_mapped);
+	if (nvmev_vdev->storage_mapped) {
+		if (nvmev_vdev->memmap_allocated)
+			; /* storage_mapped points inside memmap_alloc, freed later */
+		else
+			memunmap(nvmev_vdev->storage_mapped);
+	}
 
 	if (nvmev_vdev->io_unit_stat)
 		kfree(nvmev_vdev->io_unit_stat);
+
+	if (nvmev_vdev->memmap_allocated && nvmev_vdev->memmap_alloc) {
+		free_pages_exact(nvmev_vdev->memmap_alloc, nvmev_vdev->memmap_alloc_size);
+		nvmev_vdev->memmap_alloc = NULL;
+		nvmev_vdev->memmap_allocated = false;
+	}
 }
 
 static bool __load_configs(struct nvmev_config *config)
@@ -474,8 +622,38 @@ static bool __load_configs(struct nvmev_config *config)
 	unsigned int cpu_nr;
 	char *cpu;
 
+	/* Optional: apply predefined performance profile before validation */
+	nvmev_apply_profile(profile_name);
+
 	if (__validate_configs() < 0) {
 		return false;
+	}
+
+	/* If user did not reserve memory, allocate contiguous region */
+	if (!memmap_start) {
+		unsigned long try_size = memmap_size;
+		while (try_size >= MB(2)) {
+			memmap_alloc = alloc_pages_exact(try_size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
+			if (memmap_alloc) {
+				memmap_allocated = true;
+				memmap_alloc_size = try_size;
+				memmap_start = virt_to_phys(memmap_alloc);
+				nvmev_vdev->memmap_alloc = memmap_alloc;
+				nvmev_vdev->memmap_allocated = true;
+				nvmev_vdev->memmap_alloc_size = try_size;
+				if (try_size != memmap_size)
+					NVMEV_INFO("memmap fallback alloc %lu MiB (requested %lu MiB)\n",
+						   BYTE_TO_MB(try_size), BYTE_TO_MB(memmap_size));
+				break;
+			}
+			try_size >>= 1; /* halve and retry */
+		}
+		if (!memmap_alloc) {
+			NVMEV_ERROR("Failed to allocate contiguous memmap (requested %lu MiB)\n",
+				    BYTE_TO_MB(memmap_size));
+			return false;
+		}
+		memmap_size = memmap_alloc_size;
 	}
 
 #if (BASE_SSD == KV_PROTOTYPE)
@@ -509,6 +687,10 @@ static bool __load_configs(struct nvmev_config *config)
 			config->nr_io_workers++;
 		}
 		first = false;
+	}
+	/* if user给的 cpu 列表不足 1 worker，回退到默认值 */
+	if (config->nr_io_workers == 0) {
+		config->nr_io_workers = min_t(unsigned int, DEFAULT_IO_WORKERS, NR_MAX_IO_QUEUE);
 	}
 
 	return true;
@@ -618,6 +800,33 @@ static int NVMeV_init(void)
 
 	NVMEV_NAMESPACE_INIT(nvmev_vdev);
 
+	{
+		u16 ring_cap = (host_ctrl_ring_capacity == 0) ? 16 :
+			(host_ctrl_ring_capacity > 0xFFFF ? 0xFFFF :
+			(u16)host_ctrl_ring_capacity);
+		int hc_rc = wop_host_ctrl_create(host_ctrl_socket_path,
+					 ring_cap,
+					 &nvmev_vdev->host_ctrl);
+
+		if (hc_rc) {
+			NVMEV_ERROR("Failed to configure WoP host control bridge (%d)\n",
+				   hc_rc);
+			nvmev_vdev->host_ctrl = NULL;
+		} else if (!host_ctrl_socket_path || !host_ctrl_socket_path[0]) {
+			NVMEV_INFO("WoP host control bridge created (socket disabled)\n");
+		} else {
+			NVMEV_INFO("WoP host control bridge configured for %s\n",
+				   host_ctrl_socket_path);
+		}
+	}
+
+	/* Initialize CSD engine (vendor command path stub) */
+	ret = nvmev_csd_init(nvmev_vdev);
+	if (ret) {
+		NVMEV_ERROR("Failed to init CSD engine (%d)\n", ret);
+		/* continue without CSD support */
+	}
+
 	if (io_using_dma) {
 		if (ioat_dma_chan_set("dma7chan0") != 0) {
 			io_using_dma = false;
@@ -628,6 +837,8 @@ static int NVMeV_init(void)
 	if (!NVMEV_PCI_INIT(nvmev_vdev)) {
 		goto ret_err;
 	}
+
+	nvmev_apply_profile_overrides(profile_overrides);
 
 	__print_perf_configs();
 
@@ -649,6 +860,8 @@ static void NVMeV_exit(void)
 {
 	int i;
 
+	nvmev_csd_exit(nvmev_vdev);
+
 	if (nvmev_vdev->virt_bus != NULL) {
 		pci_stop_root_bus(nvmev_vdev->virt_bus);
 		pci_remove_root_bus(nvmev_vdev->virt_bus);
@@ -656,6 +869,9 @@ static void NVMeV_exit(void)
 
 	NVMEV_DISPATCHER_FINAL(nvmev_vdev);
 	NVMEV_IO_WORKER_FINAL(nvmev_vdev);
+
+	wop_host_ctrl_destroy(nvmev_vdev->host_ctrl);
+	nvmev_vdev->host_ctrl = NULL;
 
 	NVMEV_NAMESPACE_FINAL(nvmev_vdev);
 	NVMEV_STORAGE_FINAL(nvmev_vdev);

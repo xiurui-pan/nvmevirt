@@ -6,7 +6,7 @@
 /* Macros for channel model */
 #define NR_CREDIT_ENTRIES (1024 * 96)
 #define UNIT_TIME_INTERVAL (4000ULL) //ns, finer bucket for better seq bandwidth
-#define UNIT_XFER_SIZE (128ULL) //bytes
+#define UNIT_XFER_SIZE (128ULL) //bytes, restore finer granularity
 #define UNIT_XFER_CREDITS (1) //credits needed to transfer data(UNIT_XFER_SIZE)
 
 #define SIZE_OF_CREDIT_T 1

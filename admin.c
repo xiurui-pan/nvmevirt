@@ -1,8 +1,328 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/delay.h>
+#include <linux/jiffies.h>
+#include <linux/minmax.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+
 #include "nvmev.h"
 #include "conv_ftl.h"
 #include "zns_ftl.h"
+#include "wop_host_ctrl.h"
+#include "csd_engine.h"
+
+#define WOP_DESC_RING_CAPACITY          16U
+#define WOP_DESC_RING_SLOT_MASK         (WOP_DESC_RING_CAPACITY - 1U)
+#define WOP_DESC_RING_BASE_ADDR         0x00300000ULL
+#define WOP_DESC_RING_META_BYTES        0x00000020ULL
+#define WOP_DESC_ENTRY_BYTES            0x00000020ULL
+#define WOP_RESULT_STATUS_ENTRY_BYTES   0x00000020ULL
+#define WOP_RESULT_STATUS_BASE_ADDR     0x00310000ULL
+#define WOP_CTRL_BASE_ADDR              0x00280000ULL
+
+#define TB_RING_CTRL_ADDR               0x0000ULL
+#define TB_DESC_BASE_ADDR               0x0020ULL
+#define TB_STATUS_BASE_ADDR             0x0040ULL
+#define TB_ENTRY_STRIDE_BYTES           0x00000020ULL
+
+#define TB_CTRL_CMD_ADDR                0x0000U
+#define TB_CTRL_DESC_PTR_LO_ADDR        0x0008U
+#define TB_CTRL_DESC_PTR_HI_ADDR        0x000CU
+
+#define WOP_STATUS_PENDING              0x00000001U
+#define WOP_STATUS_COMPLETE             0x00000002U
+#define WOP_STATUS_ERROR                0x80000000U
+
+struct wop_descriptor_host {
+	__le16 cmd_id;
+	u8 mode;
+	u8 flags;
+	__le64 tlwe_src_addr;
+	__le64 glwe_dst_addr;
+	__le64 gpu_shared_addr;
+	__le16 tlwe_words;
+	u8 glwe_words;
+	u8 reserved;
+} __packed;
+
+struct wop_result_status_host {
+	__le64 timestamp_ns;
+	__le64 latency_ns;
+	__le32 error_code;
+	__le32 status;
+	__le16 cmd_id;
+	__le16 reserved0;
+	__le32 reserved1;
+} __packed;
+
+struct wop_ring_ctrl_host {
+	__le16 head;
+	__le16 tail;
+	__le16 pending;
+	__le16 capacity;
+	__le32 busy_mask;
+	__le32 doorbell_count;
+	__le32 release_count;
+	__le32 last_cmd_id;
+	__le32 reserved[4];
+} __packed;
+
+struct wop_ring_state {
+	u16 head;
+	u16 tail;
+	u16 pending;
+	u16 capacity;
+	u32 busy_mask;
+	u32 slot_busy_mask;
+	u32 doorbell_count;
+	u32 release_count;
+	u16 last_cmd_id;
+};
+
+struct wop_slot_state {
+	bool busy;
+	u16 cmd_id;
+	u64 desc_host_addr;
+	u64 status_host_addr;
+};
+
+struct wop_descriptor_cpu {
+	u16 cmd_id;
+	u8 mode;
+	u8 flags;
+	u64 tlwe_src_addr;
+	u64 glwe_dst_addr;
+	u64 gpu_shared_addr;
+	u16 tlwe_words;
+	u8 glwe_words;
+	u8 reserved;
+};
+
+struct wop_result_status_cpu {
+	u64 timestamp_ns;
+	u64 latency_ns;
+	u32 error_code;
+	u32 status;
+	u16 cmd_id;
+};
+
+static DEFINE_SPINLOCK(wop_ring_lock);
+static struct wop_ring_state wop_ring_state = {
+	.capacity = WOP_DESC_RING_CAPACITY,
+};
+static struct wop_slot_state wop_slot_states[WOP_DESC_RING_CAPACITY];
+
+static inline void *wop_storage_ptr(u64 addr, size_t size)
+{
+	u64 storage_start = nvmev_vdev->config.storage_start;
+	u64 storage_size = nvmev_vdev->config.storage_size;
+	u8 *base = nvmev_vdev->storage_mapped;
+	u64 offset;
+
+	if (!base)
+		return NULL;
+
+	if (addr >= storage_start && addr + size <= storage_start + storage_size)
+		offset = addr - storage_start;
+	else
+		offset = addr;
+
+	if (offset + size > storage_size)
+		return NULL;
+
+	return base + offset;
+}
+
+static inline u32 wop_slot_mask(u16 slot)
+{
+	return BIT(slot & WOP_DESC_RING_SLOT_MASK);
+}
+
+static void wop_ring_mark_busy_state(struct wop_ring_state *state,
+				     u16 cmd_id, u16 slot)
+{
+	u32 mask = wop_slot_mask(slot);
+	u16 prev_pending = state->pending;
+
+	state->busy_mask |= mask;
+	state->slot_busy_mask |= mask;
+	state->pending = min_t(u16, state->pending + 1U, state->capacity);
+	state->tail = (slot + 1U) % state->capacity;
+	if (prev_pending == 0U)
+		state->head = slot;
+	state->last_cmd_id = cmd_id;
+	state->doorbell_count++;
+}
+
+static void wop_ring_mark_free_state(struct wop_ring_state *state,
+				     u16 cmd_id, u16 slot, bool account_release)
+{
+	u32 mask = wop_slot_mask(slot);
+	u16 next = slot;
+	unsigned int i;
+
+	state->busy_mask &= ~mask;
+	state->slot_busy_mask &= ~mask;
+	if (state->pending > 0U)
+		state->pending--;
+	if (account_release)
+		state->release_count++;
+	state->last_cmd_id = cmd_id;
+
+	if (state->head == slot) {
+		for (i = 0; i < state->capacity; ++i) {
+			next = (next + 1U) % state->capacity;
+			if (state->busy_mask & wop_slot_mask(next)) {
+				state->head = next;
+				return;
+			}
+		}
+		state->head = state->tail;
+	}
+}
+
+static void wop_pack_ring_meta(const struct wop_ring_state *state, u64 qwords[4])
+{
+	u32 busy_ext = state->busy_mask;
+	u32 slot_ext = state->slot_busy_mask;
+	u64 q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+
+	q0 |= (u64)state->head & 0xFFFFULL;
+	q0 |= ((u64)state->tail & 0xFFFFULL) << 16;
+	q0 |= ((u64)state->pending & 0xFFFFULL) << 32;
+	q0 |= ((u64)state->capacity & 0xFFFFULL) << 48;
+
+	q1 |= (u64)busy_ext;
+	q1 |= ((u64)state->doorbell_count) << 32;
+
+	q2 |= (u64)state->release_count;
+	q2 |= ((u64)state->last_cmd_id & 0xFFFFULL) << 48;
+
+	q3 |= (u64)slot_ext;
+
+	qwords[0] = q0;
+	qwords[1] = q1;
+	qwords[2] = q2;
+	qwords[3] = q3;
+}
+
+static void wop_sync_ring_ctrl_host(const struct wop_ring_state *state)
+{
+	struct wop_ring_ctrl_host *ctrl;
+
+	ctrl = wop_storage_ptr(WOP_DESC_RING_BASE_ADDR,
+			       sizeof(*ctrl));
+	if (!ctrl)
+		return;
+
+	ctrl->head = cpu_to_le16(state->head);
+	ctrl->tail = cpu_to_le16(state->tail);
+	ctrl->pending = cpu_to_le16(state->pending);
+	ctrl->capacity = cpu_to_le16(state->capacity);
+	ctrl->busy_mask = cpu_to_le32(state->busy_mask);
+	ctrl->doorbell_count = cpu_to_le32(state->doorbell_count);
+	ctrl->release_count = cpu_to_le32(state->release_count);
+	ctrl->last_cmd_id = cpu_to_le32(state->last_cmd_id);
+	ctrl->reserved[0] = cpu_to_le32(state->slot_busy_mask);
+	ctrl->reserved[1] = 0;
+	ctrl->reserved[2] = 0;
+	ctrl->reserved[3] = 0;
+}
+
+static int wop_write_ring_meta_tb(const struct wop_ring_state *state)
+{
+	u64 qwords[4];
+
+	wop_pack_ring_meta(state, qwords);
+	return wop_host_ctrl_mem_write(nvmev_vdev->host_ctrl,
+				       TB_RING_CTRL_ADDR, qwords);
+}
+
+static u64 wop_result_status_default_addr(u16 slot)
+{
+	return WOP_RESULT_STATUS_BASE_ADDR +
+	       (u64)slot * WOP_RESULT_STATUS_ENTRY_BYTES;
+}
+
+static int wop_load_descriptor_cpu(u64 host_addr,
+				   struct wop_descriptor_cpu *out)
+{
+	const struct wop_descriptor_host *src;
+
+	if (!out)
+		return -EINVAL;
+
+	src = wop_storage_ptr(host_addr, sizeof(*src));
+	if (!src)
+		return -EFAULT;
+
+	out->cmd_id = le16_to_cpu(src->cmd_id);
+	out->mode = src->mode & 0x3;
+	out->flags = src->flags;
+	out->tlwe_src_addr = le64_to_cpu(src->tlwe_src_addr);
+	out->glwe_dst_addr = le64_to_cpu(src->glwe_dst_addr);
+	out->gpu_shared_addr = le64_to_cpu(src->gpu_shared_addr);
+	out->tlwe_words = le16_to_cpu(src->tlwe_words);
+	out->glwe_words = src->glwe_words;
+	out->reserved = src->reserved;
+	return 0;
+}
+
+static int wop_write_status_host(u64 host_addr,
+			 const struct wop_result_status_cpu *status)
+{
+	struct wop_result_status_host *dst;
+
+	dst = wop_storage_ptr(host_addr, sizeof(*dst));
+	if (!dst)
+		return -EFAULT;
+
+	dst->cmd_id = cpu_to_le16(status->cmd_id);
+	dst->reserved0 = 0;
+	dst->reserved1 = 0;
+	dst->latency_ns = cpu_to_le64(status->latency_ns);
+	dst->timestamp_ns = cpu_to_le64(status->timestamp_ns);
+	dst->error_code = cpu_to_le32(status->error_code);
+	dst->status = cpu_to_le32(status->status);
+	return 0;
+}
+
+static void wop_descriptor_host_from_cpu(const struct wop_descriptor_cpu *cpu,
+			       struct wop_descriptor_host *host)
+{
+	host->cmd_id = cpu_to_le16(cpu->cmd_id);
+	host->mode = cpu->mode & 0x3U;
+	host->flags = cpu->flags;
+	host->tlwe_src_addr = cpu_to_le64(cpu->tlwe_src_addr);
+	host->glwe_dst_addr = cpu_to_le64(cpu->glwe_dst_addr);
+	host->gpu_shared_addr = cpu_to_le64(cpu->gpu_shared_addr);
+	host->tlwe_words = cpu_to_le16(cpu->tlwe_words);
+	host->glwe_words = cpu->glwe_words;
+	host->reserved = cpu->reserved;
+}
+
+static void wop_result_status_host_from_cpu(const struct wop_result_status_cpu *cpu,
+				       struct wop_result_status_host *host)
+{
+	host->timestamp_ns = cpu_to_le64(cpu->timestamp_ns);
+	host->latency_ns = cpu_to_le64(cpu->latency_ns);
+	host->error_code = cpu_to_le32(cpu->error_code);
+	host->status = cpu_to_le32(cpu->status);
+	host->cmd_id = cpu_to_le16(cpu->cmd_id);
+	host->reserved0 = 0;
+	host->reserved1 = 0;
+}
+
+static void wop_result_status_cpu_from_host(const struct wop_result_status_host *host,
+				    struct wop_result_status_cpu *cpu)
+{
+	cpu->timestamp_ns = le64_to_cpu(host->timestamp_ns);
+	cpu->latency_ns = le64_to_cpu(host->latency_ns);
+	cpu->error_code = le32_to_cpu(host->error_code);
+	cpu->status = le32_to_cpu(host->status);
+	cpu->cmd_id = le16_to_cpu(host->cmd_id);
+}
 
 #define sq_entry(entry_id) \
 	queue->nvme_sq[SQ_ENTRY_TO_PAGE_NUM(entry_id)][SQ_ENTRY_TO_PAGE_OFFSET(entry_id)]
@@ -12,6 +332,286 @@
 #define prp_address_offset(prp, offset) \
 	(page_address(pfn_to_page(prp >> PAGE_SHIFT) + offset) + (prp & ~PAGE_MASK))
 #define prp_address(prp) prp_address_offset(prp, 0)
+
+#define NVME_ADMIN_OP_WOP_CONTROL 0xC0
+
+static void __make_cq_entry(int eid, u16 ret);
+
+static void __nvmev_admin_wop_control(int eid)
+{
+	struct nvmev_admin_queue *queue = nvmev_vdev->admin_q;
+	struct nvme_command *sqe = &sq_entry(eid);
+	u32 ctrl_word = le32_to_cpu(sqe->common.cdw10[0]);
+	u16 cmd_id = ctrl_word & WOP_CTRL_CMD_CMD_ID_MASK;
+	u8 mode = (ctrl_word >> WOP_CTRL_CMD_MODE_SHIFT) & 0x3;
+	u16 slot = cmd_id & WOP_DESC_RING_SLOT_MASK;
+	struct wop_descriptor_cpu desc_cpu;
+	struct wop_result_status_cpu status_cpu;
+	struct wop_result_status_cpu tb_status_cpu;
+	u64 status_host_addr;
+	u64 tb_desc_addr;
+	u64 tb_status_addr;
+	u64 desc_qwords[4];
+	u64 status_qwords[4];
+	unsigned long flags;
+	struct wop_ring_state ring_snapshot;
+	bool ring_snapshot_valid = false;
+	bool final_status_written = false;
+	int rc;
+	int ret_code = NVME_SC_SUCCESS;
+	bool slot_reserved = false;
+	bool issued_doorbell = false;
+	bool account_release = false;
+	unsigned long deadline;
+	u64 desc_host_addr;
+
+
+	if (!nvmev_vdev->host_ctrl) {
+		__make_cq_entry(eid, NVME_SC_SUCCESS);
+		return;
+	}
+
+	if (!wop_host_ctrl_ready(nvmev_vdev->host_ctrl)) {
+		rc = wop_host_ctrl_ping(nvmev_vdev->host_ctrl);
+		if (rc == -ENODEV) {
+			__make_cq_entry(eid, NVME_SC_SUCCESS);
+			return;
+		}
+		if (rc) {
+			NVMEV_ERROR("WoP host control ping failed (rc=%d)\n", rc);
+			__make_cq_entry(eid, NVME_SC_INTERNAL);
+			return;
+		}
+	}
+
+	if (ctrl_word & (WOP_CTRL_CMD_DOORBELL_MASK | WOP_CTRL_CMD_ACK_MASK)) {
+		rc = wop_host_ctrl_notify_cmd(nvmev_vdev->host_ctrl,
+					      (ctrl_word & WOP_CTRL_CMD_DOORBELL_MASK) ? "doorbell" : "ack",
+					      cmd_id,
+					      mode);
+		if (rc == -ENODEV) {
+			__make_cq_entry(eid, NVME_SC_SUCCESS);
+			return;
+		}
+		if (rc) {
+			NVMEV_ERROR("WoP host control notify failed (cmd=0x%04x rc=%d)\n",
+				    cmd_id, rc);
+			__make_cq_entry(eid, NVME_SC_INTERNAL);
+			return;
+		}
+		__make_cq_entry(eid, NVME_SC_SUCCESS);
+		return;
+	}
+
+	desc_host_addr = ((u64)le32_to_cpu(sqe->common.cdw10[2]) << 32) |
+			 le32_to_cpu(sqe->common.cdw10[1]);
+
+	rc = wop_load_descriptor_cpu(desc_host_addr, &desc_cpu);
+	if (rc) {
+		ret_code = NVME_SC_INVALID_FIELD;
+		goto out_complete;
+	}
+
+	if (desc_cpu.mode != mode)
+		desc_cpu.mode = mode;
+
+	status_host_addr = desc_cpu.gpu_shared_addr ? desc_cpu.gpu_shared_addr
+						    : wop_result_status_default_addr(slot);
+
+	status_cpu.cmd_id = cmd_id;
+	status_cpu.status = WOP_STATUS_PENDING;
+	status_cpu.error_code = 0;
+	status_cpu.latency_ns = 0;
+	status_cpu.timestamp_ns = 0;
+
+	spin_lock_irqsave(&wop_ring_lock, flags);
+	if (wop_slot_states[slot].busy) {
+		spin_unlock_irqrestore(&wop_ring_lock, flags);
+		ret_code = NVME_SC_CMDID_CONFLICT;
+		goto out_complete;
+	}
+
+	wop_slot_states[slot].busy = true;
+	wop_slot_states[slot].cmd_id = cmd_id;
+	wop_slot_states[slot].desc_host_addr = desc_host_addr;
+	wop_slot_states[slot].status_host_addr = status_host_addr;
+	wop_ring_mark_busy_state(&wop_ring_state, cmd_id, slot);
+	ring_snapshot = wop_ring_state;
+	ring_snapshot_valid = true;
+	spin_unlock_irqrestore(&wop_ring_lock, flags);
+	slot_reserved = true;
+
+	wop_sync_ring_ctrl_host(&ring_snapshot);
+rc = wop_write_ring_meta_tb(&ring_snapshot);
+if (rc) {
+	account_release = true;
+	ret_code = NVME_SC_INTERNAL;
+	goto out_release;
+}
+
+	{
+		struct wop_descriptor_host desc_host;
+
+		wop_descriptor_host_from_cpu(&desc_cpu, &desc_host);
+		memcpy(desc_qwords, &desc_host, sizeof(desc_host));
+	}
+	tb_desc_addr = TB_DESC_BASE_ADDR +
+		       (u64)slot * TB_ENTRY_STRIDE_BYTES;
+	rc = wop_host_ctrl_mem_write(nvmev_vdev->host_ctrl,
+				     tb_desc_addr,
+				     desc_qwords);
+if (rc) {
+	account_release = true;
+	ret_code = NVME_SC_INTERNAL;
+	goto out_release;
+}
+
+rc = wop_write_status_host(status_host_addr, &status_cpu);
+if (rc) {
+	account_release = true;
+	ret_code = NVME_SC_INTERNAL;
+	goto out_release;
+}
+
+	{
+		struct wop_result_status_host status_host;
+
+		wop_result_status_host_from_cpu(&status_cpu, &status_host);
+		memcpy(status_qwords, &status_host, sizeof(status_host));
+	}
+	tb_status_addr = TB_STATUS_BASE_ADDR +
+			 (u64)slot * TB_ENTRY_STRIDE_BYTES;
+rc = wop_host_ctrl_mem_write(nvmev_vdev->host_ctrl,
+			     tb_status_addr,
+			     status_qwords);
+if (rc) {
+	account_release = true;
+	ret_code = NVME_SC_INTERNAL;
+	goto out_release;
+}
+
+	{
+		u32 base_cmd = (u32)cmd_id |
+			       ((u32)(desc_cpu.mode & 0x3) << WOP_CTRL_CMD_MODE_SHIFT);
+		rc = wop_host_ctrl_axil_write(nvmev_vdev->host_ctrl,
+					      TB_CTRL_DESC_PTR_LO_ADDR,
+					      (u32)(tb_desc_addr & 0xFFFFFFFFU),
+					      0xF);
+	if (rc) {
+		account_release = true;
+		ret_code = NVME_SC_INTERNAL;
+		goto out_release;
+	}
+		rc = wop_host_ctrl_axil_write(nvmev_vdev->host_ctrl,
+					      TB_CTRL_DESC_PTR_HI_ADDR,
+					      (u32)((tb_desc_addr >> 32) & 0xFFFFFFFFU),
+					      0xF);
+	if (rc) {
+		account_release = true;
+		ret_code = NVME_SC_INTERNAL;
+		goto out_release;
+	}
+		rc = wop_host_ctrl_axil_write(nvmev_vdev->host_ctrl,
+					      TB_CTRL_CMD_ADDR,
+					      base_cmd,
+					      0xF);
+	if (!rc)
+		rc = wop_host_ctrl_axil_write(nvmev_vdev->host_ctrl,
+					      TB_CTRL_CMD_ADDR,
+					      base_cmd | WOP_CTRL_CMD_DOORBELL_MASK,
+					      0xF);
+	if (rc) {
+		account_release = true;
+		ret_code = NVME_SC_INTERNAL;
+		goto out_release;
+	}
+	wop_host_ctrl_notify_cmd(nvmev_vdev->host_ctrl, "doorbell", cmd_id, desc_cpu.mode);
+	issued_doorbell = true;
+}
+
+	deadline = jiffies + msecs_to_jiffies(5000);
+	memset(&tb_status_cpu, 0, sizeof(tb_status_cpu));
+	while (true) {
+		rc = wop_host_ctrl_mem_read(nvmev_vdev->host_ctrl,
+				    tb_status_addr,
+				    status_qwords);
+		if (rc) {
+			account_release = true;
+			ret_code = NVME_SC_INTERNAL;
+			goto out_release;
+		}
+		{
+			struct wop_result_status_host status_host;
+
+			memcpy(&status_host, status_qwords, sizeof(status_host));
+			wop_result_status_cpu_from_host(&status_host, &tb_status_cpu);
+		}
+		if (tb_status_cpu.cmd_id == cmd_id &&
+		    tb_status_cpu.status != WOP_STATUS_PENDING)
+			break;
+	if (time_after(jiffies, deadline)) {
+		ret_code = NVME_SC_INTERNAL;
+		account_release = true;
+		goto out_release;
+	}
+		usleep_range(1000, 2000);
+	}
+
+wop_write_status_host(status_host_addr, &tb_status_cpu);
+final_status_written = true;
+
+	if (tb_status_cpu.status == WOP_STATUS_COMPLETE) {
+		account_release = false;
+		ret_code = NVME_SC_SUCCESS;
+	} else {
+		account_release = true;
+		ret_code = NVME_SC_INTERNAL;
+	}
+
+if (issued_doorbell) {
+	u32 base_cmd = (u32)cmd_id |
+		       ((u32)(desc_cpu.mode & 0x3) << WOP_CTRL_CMD_MODE_SHIFT);
+	wop_host_ctrl_axil_write(nvmev_vdev->host_ctrl,
+				 TB_CTRL_CMD_ADDR,
+				 base_cmd | WOP_CTRL_CMD_ACK_MASK,
+				 0xF);
+	wop_host_ctrl_notify_cmd(nvmev_vdev->host_ctrl, "ack", cmd_id, desc_cpu.mode);
+}
+
+out_release:
+if (slot_reserved) {
+	if (account_release && !final_status_written && status_host_addr) {
+		struct wop_result_status_cpu err_status = {
+			.cmd_id = cmd_id,
+			.status = WOP_STATUS_ERROR,
+			.error_code = 1,
+			.latency_ns = 0,
+			.timestamp_ns = 0,
+		};
+		wop_write_status_host(status_host_addr, &err_status);
+	}
+
+	spin_lock_irqsave(&wop_ring_lock, flags);
+		if (wop_slot_states[slot].busy &&
+		    wop_slot_states[slot].cmd_id == cmd_id) {
+			wop_slot_states[slot].busy = false;
+			wop_slot_states[slot].cmd_id = 0;
+			wop_slot_states[slot].desc_host_addr = 0;
+			wop_slot_states[slot].status_host_addr = 0;
+			wop_ring_mark_free_state(&wop_ring_state, cmd_id, slot, account_release);
+			ring_snapshot = wop_ring_state;
+			ring_snapshot_valid = true;
+		}
+		spin_unlock_irqrestore(&wop_ring_lock, flags);
+		if (ring_snapshot_valid) {
+			wop_sync_ring_ctrl_host(&ring_snapshot);
+			wop_write_ring_meta_tb(&ring_snapshot);
+		}
+	}
+
+out_complete:
+	__make_cq_entry(eid, ret_code);
+}
 
 static void __make_cq_entry_results(int eid, u16 ret, u32 result0, u32 result1)
 {
@@ -600,6 +1200,9 @@ static void __nvmev_proc_admin_req(int entry_id)
 		break;
 	case nvme_admin_async_event:
 		__nvmev_admin_async_event(entry_id);
+		break;
+	case NVME_ADMIN_OP_WOP_CONTROL:
+		__nvmev_admin_wop_control(entry_id);
 		break;
 	case nvme_admin_activate_fw:
 	case nvme_admin_download_fw:

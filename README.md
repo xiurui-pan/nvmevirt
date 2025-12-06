@@ -4,6 +4,37 @@
 
 NVMeVirt is a versatile software-defined virtual NVMe device. It is implemented as a Linux kernel module providing the system with a virtual NVMe device of various kinds. Currently, NVMeVirt supports conventional SSDs, NVM SSDs, ZNS SSDs, etc. The device is emulated at the PCI layer, presenting a native NVMe device to the entire system. Thus, NVMeVirt has the capability not only to function as a standard storage device, but also to be utilized in advanced storage configurations, such as NVMe-oF target offloading, kernel bypassing, and PCI peer-to-peer communication.
 
+### WoP Host Control bridge (development helper)
+
+For WoP PBS integration experiments, the repository includes `tools/wop_host_bridge.py`. When the environment variable `NVMEVIRT_HOST_CTRL_SOCKET` points to the testbench AXI-Lite DPI socket (e.g. `/tmp/wop_host_ctrl.sock`), higher-level simulators can import this helper to translate WoP descriptors into the JSON protocol understood by the HDL testbench. This script mirrors the behaviour of the Python doorbell stub used in the FPGA project but does not change the kernel module on its own.
+
+```bash
+export NVMEVIRT_HOST_CTRL_SOCKET=/tmp/wop_host_ctrl.sock
+python3 tools/wop_host_bridge.py --help
+```
+
+Future work will wire vendor-specific commands (0xC0+) to the bridge so that NVMeVirt can drive the WoP accelerator path directly.
+
+### CSD/GPU passthrough profile (experimental)
+
+- Kernel module accepts `profile_name=d7p5510` to approximate Intel D7-P5510 latency/bandwidth (seq R~6.5GB/s, W~3.4GB/s, 4K R typ ~82µs, W typ ~15µs). Defaults remain unchanged if not set; you may also set `profile_overrides="rd=...,rt=...,rtail=...,wd=...,wt=...,wtail=...,units=...,shift=..."` to tweak timings at load time.
+- Vendor-specific opcode `0xC0` is consumed by the in-kernel CSD engine. Command layout: `cdw10[15:0]=tlwe_words`, `cdw10[31:16]=glwe_words`, `cdw11[1:0]=mode(0=VP/CB,1=BE,2=CB)`, `cdw11[7]=step5_only`, optional `cdw12` adds extra cycles. Lengths are clamped to RTL defaults (VP 20500, BE 1025, step5-only 513; result max 2049). PRP1/PRP2 carry TLWE source and GLWE destination. Engine models a fixed 256-cycle flush plus 5ns/cycle fabric and sets completion latency accordingly; data movement is bypassed (no host copy) to mimic pure accelerator offload. If a WoP host-control socket is configured, the descriptor is also written to the testbench doorbell window (best-effort) before completion.
+- Runtime override: `profile_overrides="rd=2000,rt=630,rtail=80000,wd=2000,wt=1200,wtail=13000,units=8,shift=12"` lets you tune delay/time/trailing and io_unit geometry without rebuilding. Overrides apply after `profile_name`.
+
+Helpers:
+- `tools/fio_d7p5510.fio` — fio job set mirroring the calibration mix (QD1/32 randread, randwrite, 128K seq R/W).
+- `tools/csd_vendor_test.sh` — sends a vendor 0xC0 admin-passthru via nvme-cli; environment variables TLWE_WORDS/GLWE_WORDS/MODE/FLAGS/EXTRA_CYCLES adjust payload.
+
+Prerequisite (official path): reserve a physical memory chunk for BAR/storage, e.g. append to GRUB:
+```
+GRUB_CMDLINE_LINUX="memmap=64M\$0x90000000"
+sudo update-grub && sudo reboot
+```
+Then load:
+```
+sudo insmod ./nvmev.ko memmap_start=0x90000000 memmap_size=64M profile_name=d7p5510
+```
+
 Further details on the design and implementation of NVMeVirt can be found in the following papers.
 - [NVMeVirt: A Versatile Software-defined Virtual NVMe Device (FAST 2023)](https://www.usenix.org/conference/fast23/presentation/kim-sang-hoon)
 - [Empowering Storage Systems Research with NVMeVirt: A Comprehensive NVMe Device Emulator (Transactions on Storage 2023)](https://dl.acm.org/doi/full/10.1145/3625006)
@@ -152,5 +183,3 @@ When contributing to this repository, please first discuss the change you wish t
 NVMeVirt is offered under the terms of the GNU General Public License version 2 as published by the Free Software Foundation. More information about this license can be found [here](https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html).
 
 Priority queue implementation [`pqueue/`](pqueue/) is offered under the terms of the BSD 2-clause license (GPL-compatible). (Copyright (c) 2014, Volkan Yazıcı <volkan.yazici@gmail.com>. All rights reserved.)
-
-

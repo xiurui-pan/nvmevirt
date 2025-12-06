@@ -9,7 +9,10 @@
 
 #include "nvme.h"
 
-#define CONFIG_NVMEV_IO_WORKER_BY_SQ
+struct wop_host_ctrl;
+
+#undef CONFIG_NVMEV_IO_WORKER_BY_SQ
+#define DEFAULT_IO_WORKERS 8
 #undef CONFIG_NVMEV_FAST_X86_IRQ_HANDLING
 
 #undef CONFIG_NVMEV_VERBOSE
@@ -190,6 +193,7 @@ struct nvmev_io_work {
 	unsigned int status;
 	unsigned int result0;
 	unsigned int result1;
+	bool skip_data_copy;
 
 	bool is_internal;
 	void *write_buffer;
@@ -253,6 +257,11 @@ struct nvmev_dev {
 
 	unsigned int mdts;
 
+	/* internal backing memory when memmap_start==0 */
+	void *memmap_alloc;
+	bool memmap_allocated;
+	unsigned long memmap_alloc_size;
+
 	struct proc_dir_entry *proc_root;
 	struct proc_dir_entry *proc_read_times;
 	struct proc_dir_entry *proc_write_times;
@@ -261,6 +270,11 @@ struct nvmev_dev {
 	struct proc_dir_entry *proc_debug;
 
 	unsigned long long *io_unit_stat;
+
+	struct wop_host_ctrl *host_ctrl;
+
+	/* CSD engine private context */
+	void *csd_priv;
 };
 
 struct nvmev_request {
@@ -272,6 +286,9 @@ struct nvmev_request {
 struct nvmev_result {
 	uint32_t status;
 	uint64_t nsecs_target;
+	uint32_t result0;
+	uint32_t result1;
+	bool skip_copy;
 };
 
 struct nvmev_ns {
@@ -317,5 +334,14 @@ void NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev);
 void NVMEV_IO_WORKER_FINAL(struct nvmev_dev *nvmev_vdev);
 int nvmev_proc_io_sq(int qid, int new_db, int old_db);
 void nvmev_proc_io_cq(int qid, int new_db, int old_db);
+
+/* CSD engine (vendor command path) */
+struct nvmev_request;
+struct nvmev_result;
+int nvmev_csd_init(struct nvmev_dev *dev);
+void nvmev_csd_exit(struct nvmev_dev *dev);
+bool nvmev_csd_handle_cmd(struct nvmev_dev *dev,
+			struct nvmev_request *req,
+			struct nvmev_result *ret);
 
 #endif /* _LIB_NVMEV_H */

@@ -6,6 +6,10 @@
 #include "nvmev.h"
 #include "ssd.h"
 
+/* Optional runtime overrides set via module params (main.c). 0 keeps defaults. */
+unsigned int nvmev_nand_4kb_lat_override;
+unsigned int nvmev_fw_4kb_lat_override;
+
 static inline uint64_t __get_ioclock(struct ssd *ssd)
 {
 	return cpu_clock(ssd->cpu_nr_dispatcher);
@@ -110,8 +114,10 @@ void ssd_init_params(struct ssdparams *spp, uint64_t capacity, uint32_t nparts)
 
 	spp->write_unit_size = WRITE_UNIT_SIZE;
 
-	spp->pg_4kb_rd_lat[CELL_TYPE_LSB] = NAND_4KB_READ_LATENCY_LSB;
-	spp->pg_4kb_rd_lat[CELL_TYPE_MSB] = NAND_4KB_READ_LATENCY_MSB;
+	spp->pg_4kb_rd_lat[CELL_TYPE_LSB] =
+		nvmev_nand_4kb_lat_override ? nvmev_nand_4kb_lat_override : NAND_4KB_READ_LATENCY_LSB;
+	spp->pg_4kb_rd_lat[CELL_TYPE_MSB] =
+		nvmev_nand_4kb_lat_override ? nvmev_nand_4kb_lat_override : NAND_4KB_READ_LATENCY_MSB;
 	spp->pg_4kb_rd_lat[CELL_TYPE_CSB] = NAND_4KB_READ_LATENCY_CSB;
 	spp->pg_rd_lat[CELL_TYPE_LSB] = NAND_READ_LATENCY_LSB;
 	spp->pg_rd_lat[CELL_TYPE_MSB] = NAND_READ_LATENCY_MSB;
@@ -120,8 +126,8 @@ void ssd_init_params(struct ssdparams *spp, uint64_t capacity, uint32_t nparts)
 	spp->blk_er_lat = NAND_ERASE_LATENCY;
 	spp->max_ch_xfer_size = MAX_CH_XFER_SIZE;
 
-	spp->fw_4kb_rd_lat = FW_4KB_READ_LATENCY;
-	spp->fw_rd_lat = FW_READ_LATENCY;
+	spp->fw_4kb_rd_lat = nvmev_fw_4kb_lat_override ? nvmev_fw_4kb_lat_override : FW_4KB_READ_LATENCY;
+	spp->fw_rd_lat = nvmev_fw_4kb_lat_override ? nvmev_fw_4kb_lat_override : FW_READ_LATENCY;
 	spp->fw_ch_xfer_lat = FW_CH_XFER_LATENCY;
 	spp->fw_wbuf_lat0 = FW_WBUF_LATENCY0;
 	spp->fw_wbuf_lat1 = FW_WBUF_LATENCY1;
@@ -363,6 +369,7 @@ uint64_t ssd_advance_write_buffer(struct ssd *ssd, uint64_t request_time, uint64
 
 uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 {
+    uint64_t dbg_fw = 0, dbg_nand = 0, dbg_ch = 0, dbg_pcie = 0;
 	int c = ncmd->cmd;
 	uint64_t cmd_stime = (ncmd->stime == 0) ? __get_ioclock(ssd) : ncmd->stime;
 	uint64_t nand_stime, nand_etime;
@@ -393,11 +400,13 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		/* read: perform NAND cmd first */
 		nand_stime = max(lun->next_lun_avail_time, cmd_stime);
 
-		if (ncmd->xfer_size == 4096) {
-			nand_etime = nand_stime + spp->pg_4kb_rd_lat[cell];
-		} else {
-			nand_etime = nand_stime + spp->pg_rd_lat[cell];
-		}
+        if (ncmd->xfer_size == 4096) {
+            nand_etime = nand_stime + spp->pg_4kb_rd_lat[cell];
+            dbg_nand = spp->pg_4kb_rd_lat[cell];
+        } else {
+            nand_etime = nand_stime + spp->pg_rd_lat[cell];
+            dbg_nand = spp->pg_rd_lat[cell];
+        }
 
 		/* read: then data transfer through channel */
 		chnl_stime = nand_etime;
@@ -405,12 +414,14 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		while (remaining) {
 			xfer_size = min(remaining, (uint64_t)spp->max_ch_xfer_size);
 			chnl_etime = chmodel_request(ch->perf_model, chnl_stime, xfer_size);
+			dbg_ch += (chnl_etime - chnl_stime);
 
-			if (ncmd->interleave_pci_dma) { /* overlap pci transfer with nand ch transfer*/
-				completed_time = ssd_advance_pcie(ssd, chnl_etime, xfer_size);
-			} else {
-				completed_time = chnl_etime;
-			}
+            if (ncmd->interleave_pci_dma) { /* overlap pci transfer with nand ch transfer*/
+                completed_time = ssd_advance_pcie(ssd, chnl_etime, xfer_size);
+                dbg_pcie += (completed_time - chnl_etime);
+            } else {
+                completed_time = chnl_etime;
+            }
 
 			remaining -= xfer_size;
 			chnl_stime = chnl_etime;
@@ -452,7 +463,7 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		return 0;
 	}
 
-	return completed_time;
+    return completed_time;
 }
 
 uint64_t ssd_next_idle_time(struct ssd *ssd)

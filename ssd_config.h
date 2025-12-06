@@ -83,25 +83,25 @@ static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
 #define MAX_CH_XFER_SIZE KB(16) /* to overlap with pcie transfer */
 #define WRITE_UNIT_SIZE (512)
 
-#define NAND_CHANNEL_BANDWIDTH (1200ull) // MB/s per channel
-#define PCIE_BANDWIDTH (7500ull)         // MB/s host link
+#define NAND_CHANNEL_BANDWIDTH (1000ull) // MB/s per channel (closer to real D7-P5510)
+#define PCIE_BANDWIDTH (6500ull)         // MB/s host link
 
 /* Latencies tuned toward Intel D7-P5510 typicals */
-#define NAND_4KB_READ_LATENCY_LSB (32000) // ns
-#define NAND_4KB_READ_LATENCY_MSB (40000) // ns
+#define NAND_4KB_READ_LATENCY_LSB (60000) // ns (pushing read bandwidth down toward 6-7GB/s)
+#define NAND_4KB_READ_LATENCY_MSB (65000) // ns
 #define NAND_4KB_READ_LATENCY_CSB (0) //not used
-#define NAND_READ_LATENCY_LSB (48000)
-#define NAND_READ_LATENCY_MSB (56000)
+#define NAND_READ_LATENCY_LSB (75000)
+#define NAND_READ_LATENCY_MSB (88000)
 #define NAND_READ_LATENCY_CSB (0) //not used
-#define NAND_PROG_LATENCY (13000)   // ~13us write prog
+#define NAND_PROG_LATENCY (9000)   // ~9us write prog (keep write a bit faster)
 #define NAND_ERASE_LATENCY (0)
 
-#define FW_4KB_READ_LATENCY (5000)
-#define FW_READ_LATENCY (7000)
-#define FW_WBUF_LATENCY0 (2500)
-#define FW_WBUF_LATENCY1 (300)
+#define FW_4KB_READ_LATENCY (3000)
+#define FW_READ_LATENCY (5000)
+#define FW_WBUF_LATENCY0 (1500)
+#define FW_WBUF_LATENCY1 (200)
 #define FW_CH_XFER_LATENCY (0)
-#define OP_AREA_PERCENT (0.07)
+#define OP_AREA_PERCENT (0.20)  /* larger spare space to defer GC */
 
 #define GLOBAL_WB_SIZE (NAND_CHANNELS * LUNS_PER_NAND_CH * ONESHOT_PAGE_SIZE * 2)
 #define WRITE_EARLY_COMPLETION 1
