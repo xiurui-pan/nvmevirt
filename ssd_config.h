@@ -70,9 +70,9 @@ enum {
 #define MDTS (6)
 #define CELL_MODE (CELL_MODE_MLC)
 
-#define SSD_PARTITIONS (4)
+#define SSD_PARTITIONS (1)       // use all channels in one namespace
 #define NAND_CHANNELS (8)
-#define LUNS_PER_NAND_CH (2)
+#define LUNS_PER_NAND_CH (6)     // boost parallelism per channel
 #define PLNS_PER_LUN (1)
 #define FLASH_PAGE_SIZE KB(32)
 #define ONESHOT_PAGE_SIZE (FLASH_PAGE_SIZE * 1)
@@ -83,22 +83,23 @@ static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
 #define MAX_CH_XFER_SIZE KB(16) /* to overlap with pcie transfer */
 #define WRITE_UNIT_SIZE (512)
 
-#define NAND_CHANNEL_BANDWIDTH (800ull) //MB/s
-#define PCIE_BANDWIDTH (3360ull) //MB/s
+#define NAND_CHANNEL_BANDWIDTH (1200ull) // MB/s per channel (stable)
+#define PCIE_BANDWIDTH (7500ull)         // MB/s host link
 
-#define NAND_4KB_READ_LATENCY_LSB (35760 - 6000) //ns
-#define NAND_4KB_READ_LATENCY_MSB (35760 + 6000) //ns
+/* Latencies tuned toward Intel D7-P5510 typicals */
+#define NAND_4KB_READ_LATENCY_LSB (32000) // ns
+#define NAND_4KB_READ_LATENCY_MSB (40000) // ns
 #define NAND_4KB_READ_LATENCY_CSB (0) //not used
-#define NAND_READ_LATENCY_LSB (36013 - 6000)
-#define NAND_READ_LATENCY_MSB (36013 + 6000)
+#define NAND_READ_LATENCY_LSB (48000)
+#define NAND_READ_LATENCY_MSB (56000)
 #define NAND_READ_LATENCY_CSB (0) //not used
-#define NAND_PROG_LATENCY (185000)
+#define NAND_PROG_LATENCY (13000)   // ~13us write prog
 #define NAND_ERASE_LATENCY (0)
 
-#define FW_4KB_READ_LATENCY (21500)
-#define FW_READ_LATENCY (30490)
-#define FW_WBUF_LATENCY0 (4000)
-#define FW_WBUF_LATENCY1 (460)
+#define FW_4KB_READ_LATENCY (5000)
+#define FW_READ_LATENCY (7000)
+#define FW_WBUF_LATENCY0 (2500)
+#define FW_WBUF_LATENCY1 (300)
 #define FW_CH_XFER_LATENCY (0)
 #define OP_AREA_PERCENT (0.07)
 

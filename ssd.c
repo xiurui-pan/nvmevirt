@@ -82,6 +82,8 @@ void ssd_init_params(struct ssdparams *spp, uint64_t capacity, uint32_t nparts)
 	NVMEV_ASSERT((spp->nchs % nparts) == 0);
 	spp->nchs /= nparts;
 	capacity /= nparts;
+	NVMEV_INFO("ssd_init_params: nparts=%u, NAND_CHANNELS=%u, nchs(after)=%u\n",
+		   nparts, NAND_CHANNELS, spp->nchs);
 
 	if (BLKS_PER_PLN > 0) {
 		/* flashpgs_per_blk depends on capacity */
