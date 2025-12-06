@@ -72,7 +72,7 @@ enum {
 
 #define SSD_PARTITIONS (1)       // use all channels in one namespace
 #define NAND_CHANNELS (8)
-#define LUNS_PER_NAND_CH (6)     // boost parallelism per channel
+#define LUNS_PER_NAND_CH (6)     // stable parallelism per channel
 #define PLNS_PER_LUN (1)
 #define FLASH_PAGE_SIZE KB(32)
 #define ONESHOT_PAGE_SIZE (FLASH_PAGE_SIZE * 1)
@@ -83,7 +83,7 @@ static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
 #define MAX_CH_XFER_SIZE KB(16) /* to overlap with pcie transfer */
 #define WRITE_UNIT_SIZE (512)
 
-#define NAND_CHANNEL_BANDWIDTH (1200ull) // MB/s per channel (stable)
+#define NAND_CHANNEL_BANDWIDTH (1200ull) // MB/s per channel
 #define PCIE_BANDWIDTH (7500ull)         // MB/s host link
 
 /* Latencies tuned toward Intel D7-P5510 typicals */
