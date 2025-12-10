@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/kernel.h>
+#include <linux/jiffies.h>
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/bitops.h>
 #include <linux/byteorder/generic.h>
 #include <linux/string.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/workqueue.h>
 
 #include "wop_host_ctrl.h"
 
@@ -38,9 +43,37 @@
 #define WOP_STATUS_COMPLETE       0x00000002U
 #define WOP_STATUS_ERROR          0x80000000U
 
+#define CSD_CQ_ENTRY(cq, entry_id) (cq)->cq[CQ_ENTRY_TO_PAGE_NUM(entry_id)][CQ_ENTRY_TO_PAGE_OFFSET(entry_id)]
+
 struct nvmev_csd_ctx {
 	struct nvmev_dev *dev;
+	void *bounce_cpu[16];
+	dma_addr_t bounce_dma[16];
+	bool bounce_from_memmap[16];
+	struct workqueue_struct *wq;
 };
+
+struct csd_wq_work {
+	struct work_struct work;
+	struct nvmev_dev *dev;
+	struct nvme_command cmd; /* snapshot */
+	int sqid;
+	int cqid;
+	int sq_entry;
+	u64 nsecs_start;
+};
+
+static void csd_worker(struct work_struct *work);
+static bool csd_prepare_result(struct nvmev_dev *dev,
+			       const struct nvme_command *cmd,
+			       u64 nsecs_start,
+			       u16 *tlwe_words_p, u16 *glwe_words_p,
+			       u8 *mode_p, u8 *flags_p,
+			       struct nvmev_result *ret,
+			       bool *host_ctrl_wanted);
+static void csd_complete_vendor(struct nvmev_dev *dev,
+				int sqid, int cqid, int sq_entry,
+				u16 command_id, struct nvmev_result *ret);
 
 struct wop_descriptor_host {
 	__le16 cmd_id;
@@ -50,8 +83,7 @@ struct wop_descriptor_host {
 	__le64 glwe_dst_addr;
 	__le64 gpu_shared_addr;
 	__le16 tlwe_words;
-	u8 glwe_words;
-	u8 reserved;
+	__le16 glwe_words;
 } __packed;
 
 struct wop_result_status_host {
@@ -73,6 +105,16 @@ int nvmev_csd_init(struct nvmev_dev *dev)
 		return -ENOMEM;
 
 	ctx->dev = dev;
+	ctx->wq = alloc_workqueue("nvmev_csd_wq",
+				  WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
+				  1);
+	if (!ctx->wq) {
+		kfree(ctx);
+		return -ENOMEM;
+	}
+	memset(ctx->bounce_cpu, 0, sizeof(ctx->bounce_cpu));
+	memset(ctx->bounce_dma, 0, sizeof(ctx->bounce_dma));
+	memset(ctx->bounce_from_memmap, 0, sizeof(ctx->bounce_from_memmap));
 	dev->csd_priv = ctx;
 
 	NVMEV_INFO("CSD engine initialized (vendor opcode 0xC0)\n");
@@ -82,32 +124,80 @@ int nvmev_csd_init(struct nvmev_dev *dev)
 void nvmev_csd_exit(struct nvmev_dev *dev)
 {
 	struct nvmev_csd_ctx *ctx = dev ? dev->csd_priv : NULL;
+	size_t bounce_sz = CSD_RESULT_LEN_DEFAULT * sizeof(u64);
+	int i;
+
+	if (ctx && ctx->wq)
+		destroy_workqueue(ctx->wq);
+
+	if (ctx && dev && dev->pdev) {
+		for (i = 0; i < 16; i++) {
+			if (!ctx->bounce_cpu[i])
+				continue;
+			if (ctx->bounce_from_memmap[i])
+				memunmap(ctx->bounce_cpu[i]);
+			else
+				dma_free_coherent(&dev->pdev->dev, bounce_sz,
+						  ctx->bounce_cpu[i],
+						  ctx->bounce_dma[i]);
+		}
+	}
 	dev->csd_priv = NULL;
 	kfree(ctx);
 }
 
-/* Return true if command is consumed by CSD engine */
-bool nvmev_csd_handle_cmd(struct nvmev_dev *dev,
-			struct nvmev_request *req,
-			struct nvmev_result *ret)
+bool nvmev_csd_queue_snapshot(struct nvmev_dev *dev,
+			      const struct nvme_command *cmd_snapshot,
+			      int sqid, int cqid, int sq_entry,
+			      u64 nsecs_start)
 {
-	struct nvme_command *cmd;
+	struct nvmev_csd_ctx *ctx = dev ? dev->csd_priv : NULL;
+	struct csd_wq_work *job;
+
+	if (!dev || !ctx || !cmd_snapshot)
+		return false;
+	if (cmd_snapshot->common.opcode < NVMEV_CSD_OPCODE)
+		return false;
+
+	job = kzalloc(sizeof(*job), GFP_ATOMIC);
+	if (!job)
+		return false;
+
+	INIT_WORK(&job->work, csd_worker);
+	job->dev = dev;
+	job->cmd = *cmd_snapshot;
+	job->sqid = sqid;
+	job->cqid = cqid;
+	job->sq_entry = sq_entry;
+	job->nsecs_start = nsecs_start;
+
+	queue_work(ctx->wq, &job->work);
+	return true;
+}
+
+/* Return true if command is consumed by CSD engine */
+static bool csd_prepare_result(struct nvmev_dev *dev,
+			       const struct nvme_command *cmd,
+			       u64 nsecs_start,
+			       u16 *tlwe_words_p, u16 *glwe_words_p,
+			       u8 *mode_p, u8 *flags_p,
+			       struct nvmev_result *ret,
+			       bool *host_ctrl_wanted)
+{
 	u32 cdw10, cdw11, cdw12, cdw13, cdw14;
 	u16 tlwe_words_raw, glwe_words_raw;
 	bool step5_only;
 	u8 mode;
 	u16 tlwe_words;
 	u16 glwe_words;
+	u64 prp2;
 	u64 gpu_shared_addr;
 	u64 cycles;
 	u64 total_ns;
-	bool host_ctrl_used = false;
+	struct nvmev_csd_ctx *ctx = dev->csd_priv;
 
-	if (!dev || !req || !ret)
-		return false;
-
-	cmd = req->cmd;
-	if (!cmd || cmd->common.opcode < NVMEV_CSD_OPCODE)
+	if (!dev || !cmd || !ret || !tlwe_words_p || !glwe_words_p ||
+	    !mode_p || !flags_p || !host_ctrl_wanted)
 		return false;
 
 	cdw10 = le32_to_cpu(cmd->common.cdw10[0]);
@@ -115,6 +205,7 @@ bool nvmev_csd_handle_cmd(struct nvmev_dev *dev,
 	cdw12 = le32_to_cpu(cmd->common.cdw10[2]); /* optional extra cycles */
 	cdw13 = le32_to_cpu(cmd->common.cdw10[3]);
 	cdw14 = le32_to_cpu(cmd->common.cdw10[4]);
+	prp2 = le64_to_cpu(cmd->common.prp2);
 
 	tlwe_words_raw = cdw10 & 0xFFFFU;
 	glwe_words_raw = (cdw10 >> 16) & 0xFFFFU;
@@ -153,7 +244,8 @@ bool nvmev_csd_handle_cmd(struct nvmev_dev *dev,
 	}
 
 	cycles = (u64)CSD_FLUSH_CYCLES + tlwe_words + glwe_words + cdw12;
-	if (dev->host_ctrl)
+	/* host_ctrl 只有配置了有效 socket_path 时才增加额外开销 */
+	if (dev->host_ctrl && wop_host_ctrl_ready(dev->host_ctrl))
 		cycles += 100; /* bridge bookkeeping overhead */
 
 	if (step5_only)
@@ -165,88 +257,208 @@ bool nvmev_csd_handle_cmd(struct nvmev_dev *dev,
 
 	total_ns += cycles * CSD_CYCLE_NS;
 
-	/* Optional host-ctrl bridge (best-effort) */
-	if (dev->host_ctrl) {
-		u64 desc_addr = TB_DESC_BASE_ADDR;
-		u64 status_addr = TB_STATUS_BASE_ADDR;
+	ret->status = NVME_SC_SUCCESS;
+	ret->nsecs_target = nsecs_start + 50000ULL; /* minimal latency to satisfy host */
+	ret->result0 = glwe_words;
+	ret->result1 = tlwe_words;
+	/* 需搬运数据：让上层正常处理 PRP 数据路径 */
+	ret->skip_copy = false;
+
+	*tlwe_words_p = tlwe_words;
+	*glwe_words_p = glwe_words;
+	*mode_p = mode;
+	*flags_p = (u8)cdw11;
+	*host_ctrl_wanted = dev->host_ctrl && wop_host_ctrl_ready(dev->host_ctrl);
+
+	NVMEV_DEBUG("CSD cmd op=0x%02x tlwe=%u glwe=%u flags=0x%02x gpu=0x%llx delay=%lluns hc=%d\n",
+			cmd->common.opcode, tlwe_words, glwe_words,
+			(u32)cdw11 & 0xFFU, gpu_shared_addr, total_ns,
+			*host_ctrl_wanted);
+
+	NVMEV_INFO("CSD: op=0x%02x mode=%u tlwe=%u glwe=%u flags=0x%02x extra=%u target=%lluns hc=%d%s\n",
+		   cmd->common.opcode, mode, tlwe_words, glwe_words, (u32)cdw11 & 0xFFU,
+		   cdw12, ret->nsecs_target - nsecs_start, *host_ctrl_wanted,
+		   *host_ctrl_wanted ? " (host_ctrl)" : "");
+
+	return true;
+}
+
+static void csd_worker(struct work_struct *work)
+{
+	struct csd_wq_work *job = container_of(work, struct csd_wq_work, work);
+	struct nvmev_dev *dev = job->dev;
+	struct nvmev_csd_ctx *ctx = dev ? dev->csd_priv : NULL;
+	struct nvmev_result ret = {0};
+	u16 tlwe_words = 0, glwe_words = 0;
+	u8 mode = 0, flags = 0;
+	bool host_ctrl_wanted = false;
+	u32 cdw12;
+
+	if (!dev || !ctx)
+		goto out;
+
+	if (!csd_prepare_result(dev, &job->cmd, job->nsecs_start,
+				&tlwe_words, &glwe_words,
+				&mode, &flags, &ret, &host_ctrl_wanted))
+		goto out;
+
+	if (host_ctrl_wanted && dev->host_ctrl && wop_host_ctrl_ready(dev->host_ctrl)) {
+		u16 slot = job->cmd.common.command_id & 0xF;
+		u64 desc_addr = TB_DESC_BASE_ADDR + (u64)slot * TB_ENTRY_STRIDE_BYTES;
+		u64 status_addr = TB_STATUS_BASE_ADDR + (u64)slot * TB_ENTRY_STRIDE_BYTES;
 		u64 qwords[4] = {0};
 		u64 status_q[4] = {0};
 		struct wop_descriptor_host desc = {0};
 		struct wop_result_status_host st = {0};
 		u32 base_cmd;
 		int rc;
+		size_t bounce_sz = CSD_RESULT_LEN_DEFAULT * sizeof(u64);
+		bool can_use_prp2_memmap = false;
+		bool can_use_slot_memmap = false;
+		phys_addr_t phys;
+		u64 prp2 = le64_to_cpu(job->cmd.common.prp2);
+		u64 prp1 = le64_to_cpu(job->cmd.common.prp1);
+		phys_addr_t tlwe_default = dev->config.memmap_start;
 
-		desc.cmd_id = cpu_to_le16(cmd->common.command_id);
+		/* If host didn't provide PRP1 (io-passthru with data_len=0),
+		 * fallback to memmap_start so TLWE can be staged there. */
+		if (!prp1 && tlwe_default)
+			job->cmd.common.prp1 = cpu_to_le64(tlwe_default);
+
+		/* Ensure bounce buffer exists */
+		if (!ctx->bounce_cpu[slot]) {
+			/* Prefer PRP2 if inside reserved memmap */
+			if (prp2 && dev->config.memmap_start && dev->config.memmap_size) {
+				phys_addr_t start = dev->config.memmap_start;
+				phys_addr_t end = start + dev->config.memmap_size;
+				phys_addr_t prp2_end = prp2 + (phys_addr_t)bounce_sz;
+				if (prp2 >= start && prp2_end <= end)
+					can_use_prp2_memmap = true;
+			}
+
+			if (can_use_prp2_memmap) {
+				phys = prp2;
+				ctx->bounce_cpu[slot] = memremap(phys, bounce_sz, MEMREMAP_WB);
+				if (!ctx->bounce_cpu[slot]) {
+					NVMEV_ERROR("CSD host_ctrl memremap(PRP2) failed slot=%u addr=0x%llx\n",
+						    slot, (unsigned long long)phys);
+					goto complete;
+				}
+				ctx->bounce_dma[slot] = phys;
+				ctx->bounce_from_memmap[slot] = true;
+			} else {
+				/*
+				 * Use reserved storage region (memmap_start + 1MB ..) to
+				 * avoid clobbering NVMe BAR/doorbells that occupy the
+				 * first 1MB of memmap. Each slot gets a dedicated stripe.
+				 */
+				phys = dev->config.storage_start +
+				       (phys_addr_t)slot * bounce_sz;
+				can_use_slot_memmap = dev->config.storage_start &&
+					(phys + bounce_sz <= dev->config.storage_start + dev->config.storage_size);
+
+				if (can_use_slot_memmap) {
+					ctx->bounce_cpu[slot] = memremap(phys, bounce_sz, MEMREMAP_WB);
+					if (!ctx->bounce_cpu[slot]) {
+						NVMEV_ERROR("CSD host_ctrl bounce memremap failed slot=%u addr=0x%llx\n",
+							    slot, (unsigned long long)phys);
+						goto complete;
+					}
+					ctx->bounce_dma[slot] = phys;
+					ctx->bounce_from_memmap[slot] = true;
+				} else {
+					ctx->bounce_cpu[slot] = dma_alloc_coherent(&dev->pdev->dev,
+										   bounce_sz,
+										   &ctx->bounce_dma[slot],
+										   GFP_KERNEL);
+					if (!ctx->bounce_cpu[slot]) {
+						NVMEV_ERROR("CSD host_ctrl bounce alloc failed slot=%u\n", slot);
+						goto complete;
+					}
+					ctx->bounce_from_memmap[slot] = false;
+				}
+			}
+			memset(ctx->bounce_cpu[slot], 0, bounce_sz);
+		}
+
+		desc.cmd_id = cpu_to_le16(job->cmd.common.command_id);
 		desc.mode = mode & 0x3U;
-		desc.flags = (u8)cdw11;
-		desc.tlwe_src_addr = cpu_to_le64(cmd->common.prp1);
-		desc.glwe_dst_addr = cpu_to_le64(cmd->common.prp2);
-		desc.gpu_shared_addr = cpu_to_le64(gpu_shared_addr);
+		desc.flags = flags;
+		desc.tlwe_src_addr = job->cmd.common.prp1;
+		desc.glwe_dst_addr = cpu_to_le64(ctx->bounce_dma[slot]);
+		desc.gpu_shared_addr = cpu_to_le64(((u64)le32_to_cpu(job->cmd.common.cdw10[4]) << 32) |
+						   le32_to_cpu(job->cmd.common.cdw10[3]));
 		desc.tlwe_words = cpu_to_le16(tlwe_words);
-		desc.glwe_words = (u8)glwe_words;
+		desc.glwe_words = cpu_to_le16(glwe_words);
 
 		memcpy(qwords, &desc, sizeof(desc));
+		NVMEV_INFO("CSD host_ctrl async desc cmd=0x%04x mode=%u tlwe=%u glwe=%u",
+			   job->cmd.common.command_id, mode, tlwe_words, glwe_words);
+
 		rc = wop_host_ctrl_mem_write(dev->host_ctrl, desc_addr, qwords);
-		if (!rc) {
-			base_cmd = (u32)cmd->common.command_id |
-				((u32)(desc.mode & 0x3U) << WOP_CTRL_CMD_MODE_SHIFT);
-			wop_host_ctrl_axil_write(dev->host_ctrl,
-					      TB_CTRL_DESC_PTR_LO_ADDR,
-					      (u32)(desc_addr & 0xFFFFFFFFU), 0xF);
-			wop_host_ctrl_axil_write(dev->host_ctrl,
-					      TB_CTRL_DESC_PTR_HI_ADDR,
-					      (u32)((desc_addr >> 32) & 0xFFFFFFFFU), 0xF);
-			wop_host_ctrl_axil_write(dev->host_ctrl,
-					      TB_CTRL_CMD_ADDR,
-					      base_cmd | WOP_CTRL_CMD_DOORBELL_MASK,
-					      0xF);
-			/* non-blocking status write (pending) */
-			st.cmd_id = cpu_to_le16(cmd->common.command_id);
-			st.status = cpu_to_le32(WOP_STATUS_PENDING);
-			memcpy(status_q, &st, sizeof(st));
-			wop_host_ctrl_mem_write(dev->host_ctrl, status_addr, status_q);
-			host_ctrl_used = true;
-		} else {
+		if (rc) {
 			NVMEV_ERROR("CSD host_ctrl mem_write(desc) failed rc=%d\n", rc);
+			goto complete;
 		}
+
+		base_cmd = (u32)job->cmd.common.command_id |
+			((u32)(mode & 0x3U) << WOP_CTRL_CMD_MODE_SHIFT);
+		wop_host_ctrl_axil_write(dev->host_ctrl,
+				      TB_CTRL_DESC_PTR_LO_ADDR,
+				      (u32)(desc_addr & 0xFFFFFFFFU), 0xF);
+		wop_host_ctrl_axil_write(dev->host_ctrl,
+				      TB_CTRL_DESC_PTR_HI_ADDR,
+				      (u32)((desc_addr >> 32) & 0xFFFFFFFFU), 0xF);
+		wop_host_ctrl_axil_write(dev->host_ctrl,
+				      TB_CTRL_CMD_ADDR,
+				      base_cmd | WOP_CTRL_CMD_DOORBELL_MASK,
+				      0xF);
+		/* pending status */
+		st.cmd_id = cpu_to_le16(job->cmd.common.command_id);
+		st.status = cpu_to_le32(WOP_STATUS_PENDING);
+		memcpy(status_q, &st, sizeof(st));
+		wop_host_ctrl_mem_write(dev->host_ctrl, status_addr, status_q);
 	}
 
-	ret->status = NVME_SC_SUCCESS;
-	ret->nsecs_target = req->nsecs_start + total_ns;
-	ret->result0 = glwe_words;
-	ret->result1 = tlwe_words;
-	ret->skip_copy = true;
+complete:
+	csd_complete_vendor(dev, job->sqid, job->cqid, job->sq_entry,
+			    job->cmd.common.command_id, &ret);
+out:
+	kfree(job);
+}
+static void csd_complete_vendor(struct nvmev_dev *dev,
+				int sqid, int cqid, int sq_entry,
+				u16 command_id, struct nvmev_result *ret)
+{
+	struct nvmev_completion_queue *cq = (cqid > 0 && cqid <= dev->nr_cq)
+						? dev->cqes[cqid]
+						: NULL;
+	struct nvme_completion *cqe;
+	int cq_head;
 
-	/* If TB already reported completion, trust its latency/status */
-	if (host_ctrl_used) {
-		struct wop_result_status_host st_host = {0};
-		u64 qres[4] = {0};
-		u64 lat = 0;
-		int rc;
+	if (!cq || !ret)
+		return;
 
-		rc = wop_host_ctrl_mem_read(dev->host_ctrl, TB_STATUS_BASE_ADDR, qres);
-		if (!rc) {
-			memcpy(&st_host, qres, sizeof(st_host));
-			if (le16_to_cpu(st_host.cmd_id) == cmd->common.command_id &&
-			    (le32_to_cpu(st_host.status) & (WOP_STATUS_COMPLETE | WOP_STATUS_ERROR))) {
-				lat = le64_to_cpu(st_host.latency_ns);
-				if (lat)
-					ret->nsecs_target = req->nsecs_start + lat;
-				if (le32_to_cpu(st_host.status) & WOP_STATUS_ERROR)
-					ret->status = NVME_SC_INTERNAL;
-			}
-		}
+	spin_lock(&cq->entry_lock);
+	cq_head = cq->cq_head;
+	cqe = &CSD_CQ_ENTRY(cq, cq_head);
+
+	cqe->command_id = command_id;
+	cqe->sq_id = sqid;
+	cqe->sq_head = sq_entry;
+	cqe->status = cq->phase | (ret->status << 1);
+	cqe->result0 = ret->result0;
+	cqe->result1 = ret->result1;
+
+	if (++cq_head == cq->queue_size) {
+		cq_head = 0;
+		cq->phase = !cq->phase;
 	}
 
-	NVMEV_DEBUG("CSD cmd op=0x%02x tlwe=%u glwe=%u flags=0x%02x gpu=0x%llx delay=%lluns hc=%d\n",
-			cmd->common.opcode, tlwe_words, glwe_words,
-			(u32)cdw11 & 0xFFU, gpu_shared_addr, total_ns,
-			host_ctrl_used);
+	cq->cq_head = cq_head;
+	cq->interrupt_ready = true;
+	spin_unlock(&cq->entry_lock);
 
-	NVMEV_INFO("CSD: op=0x%02x mode=%u tlwe=%u glwe=%u flags=0x%02x extra=%u target=%lluns hc=%d%s\n",
-		   cmd->common.opcode, mode, tlwe_words, glwe_words, (u32)cdw11 & 0xFFU,
-		   cdw12, ret->nsecs_target - req->nsecs_start, host_ctrl_used,
-		   host_ctrl_used ? " (host_ctrl)" : "");
-
-	return true;
+	if (cq->irq_enabled)
+		nvmev_signal_irq(cq->irq_vector);
 }

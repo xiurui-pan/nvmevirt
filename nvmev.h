@@ -340,8 +340,9 @@ struct nvmev_request;
 struct nvmev_result;
 int nvmev_csd_init(struct nvmev_dev *dev);
 void nvmev_csd_exit(struct nvmev_dev *dev);
-bool nvmev_csd_handle_cmd(struct nvmev_dev *dev,
-			struct nvmev_request *req,
-			struct nvmev_result *ret);
+bool nvmev_csd_queue_snapshot(struct nvmev_dev *dev,
+			      const struct nvme_command *cmd_snapshot,
+			      int sqid, int cqid, int sq_entry,
+			      u64 nsecs_start);
 
 #endif /* _LIB_NVMEV_H */

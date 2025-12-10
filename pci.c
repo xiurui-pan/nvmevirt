@@ -309,15 +309,13 @@ static int nvmev_pci_write(struct pci_bus *bus, unsigned int devfn, int where, i
 	} else if (where < OFFS_PCI_MSIX_CAP) {
 		// PCI_PM_CAP
 	} else if (where < OFFS_PCIE_CAP) {
-		// PCI_MSIX_CAP
+		// PCI_MSIX_CAP: force-disable MSI-X to avoid host nvme reset path
 		target -= OFFS_PCI_MSIX_CAP;
 		if (target == PCI_MSIX_FLAGS) {
-			mask = PCI_MSIX_FLAGS_MASKALL | /* 0x4000 */
-			       PCI_MSIX_FLAGS_ENABLE; /* 0x8000 */
-
-			if ((nvmev_vdev->pdev) && ((val ^ _val) & PCI_MSIX_FLAGS_ENABLE)) {
-				nvmev_vdev->pdev->msix_enabled = !!(_val & PCI_MSIX_FLAGS_ENABLE);
-			}
+			mask = PCI_MSIX_FLAGS_MASKALL | PCI_MSIX_FLAGS_ENABLE;
+			_val &= ~PCI_MSIX_FLAGS_ENABLE;
+			if (nvmev_vdev->pdev)
+				nvmev_vdev->pdev->msix_enabled = 0;
 		} else {
 			mask = 0x0;
 		}
@@ -355,7 +353,7 @@ static void __dump_pci_dev(struct pci_dev *dev)
 	NVMEV_DEBUG("devfn: %u, class: %x\n", dev->devfn, dev->class);
 	NVMEV_DEBUG("sysdata: %p, slot: %p\n", dev->sysdata, dev->slot);
 	NVMEV_DEBUG("pin: %d, irq: %u\n", dev->pin, dev->irq);
-	NVMEV_DEBUG("msi: %d, msi-x:%d\n", dev->msi_enabled, dev->msix_enabled);
+	NVMEV_DEBUG("msi: %d, msi-x:%d (forced off)\n", dev->msi_enabled, dev->msix_enabled);
 	NVMEV_DEBUG("resource[0]: %llx\n", pci_resource_start(dev, 0));
 	*/
 }
@@ -542,7 +540,8 @@ static void PCI_MSIXCAP_SETTINGS(struct pci_msix_cap *msixcap)
 	msixcap->mxid.cid = PCI_CAP_ID_MSIX;
 	msixcap->mxid.next = OFFS_PCIE_CAP;
 
-	msixcap->mxc.mxe = 1;
+	/* Force MSI-X disabled; keep structure for capability walk */
+	msixcap->mxc.mxe = 0;
 	msixcap->mxc.ts = 127; // encoded as n-1
 
 	msixcap->mtab.tbir = 0;

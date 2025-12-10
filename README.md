@@ -15,10 +15,25 @@ python3 tools/wop_host_bridge.py --help
 
 Future work will wire vendor-specific commands (0xC0+) to the bridge so that NVMeVirt can drive the WoP accelerator path directly.
 
-### CSD/GPU passthrough profile (experimental)
+- ### CSD/GPU passthrough profile (experimental)
 
 - Kernel module accepts `profile_name=d7p5510` to approximate Intel D7-P5510 latency/bandwidth (seq R~6.5GB/s, W~3.4GB/s, 4K R typ ~82µs, W typ ~15µs). Defaults remain unchanged if not set; you may also set `profile_overrides="rd=...,rt=...,rtail=...,wd=...,wt=...,wtail=...,units=...,shift=..."` to tweak timings at load time.
-- Vendor-specific opcode `0xC0` is consumed by the in-kernel CSD engine. Command layout: `cdw10[15:0]=tlwe_words`, `cdw10[31:16]=glwe_words`, `cdw11[1:0]=mode(0=VP/CB,1=BE,2=CB)`, `cdw11[7]=step5_only`, optional `cdw12` adds extra cycles. Lengths are clamped to RTL defaults (VP 20500, BE 1025, step5-only 513; result max 2049). PRP1/PRP2 carry TLWE source and GLWE destination. Engine models a fixed 256-cycle flush plus 5ns/cycle fabric and sets completion latency accordingly; data movement is bypassed (no host copy) to mimic pure accelerator offload. If a WoP host-control socket is configured, the descriptor is also written to the testbench doorbell window (best-effort) before completion.
+- Vendor-specific opcode `0xC0` is consumed by the in-kernel CSD engine. Command layout: `cdw10[15:0]=tlwe_words`, `cdw10[31:16]=glwe_words`, `cdw11[1:0]=mode(0=VP/CB,1=BE,2=CB)`, `cdw11[7]=step5_only`, optional `cdw12` adds extra cycles. Lengths are clamped to RTL defaults (VP 20500, BE 1025, step5-only 513; result max 2049). PRP1/PRP2 carry TLWE source and GLWE destination; data copy is enabled (no `skip_copy`), so buffers in the reserved memmap will be read/written as on real hardware. Engine models a fixed 256-cycle flush plus 5ns/cycle fabric and sets completion latency accordingly.
+- Host-control bridge: if `host_ctrl_socket_path` is set, a descriptor/status doorbell is issued to `/tmp/wop_host_ctrl.sock` (default in tools). Bounce buffers now live in the memmap storage window (memmap_start + 1MB) to avoid clobbering NVMe BAR/doorbells; PRP2 inside the memmap is used directly when possible. A software backend (`tools/csd_sw_backend.py`) mirrors the JSON protocol, pulls TLWE from PRP1 via `/dev/mem`, runs `cpu_reference_runner`, and writes GLWE back to PRP2. Run as root:
+  ```bash
+  sudo ./tools/csd_sw_backend.py \
+    --socket /tmp/wop_host_ctrl.sock \
+    --keyset ../hpu_fpga_fin/tmp_assets/wop_keyset.bin \
+    --cpu-runner ../hpu_fpga_fin/sw/gpu_runtime_service/build/cpu_reference_runner
+  ```
+  Ensure `host_ctrl_socket_path=/tmp/wop_host_ctrl.sock` is passed when loading `nvmev.ko`. This backend is a drop-in for early end-to-end validation; GPU/P2P paths remain unchanged.
+- Quick e2e (CPU backend): prepare TLWE data, then run
+  ```bash
+  TLWE_FILE=/path/to/tlwe.bin OUT_GLWE=/tmp/csd_glwe_out.bin \
+    GOLDEN=/path/to/golden_glwe.bin \
+    ./tools/csd_e2e_smoke.sh /dev/nvme3n1
+  ```
+  It reloads the module, starts the software backend, sends opcode 0xC0 (tlwe_words=513, glwe_words=2049 by default), saves GLWE to OUT_GLWE, optional golden compare, tails dmesg, and cleans up.
 - Runtime override: `profile_overrides="rd=2000,rt=630,rtail=80000,wd=2000,wt=1200,wtail=13000,units=8,shift=12"` lets you tune delay/time/trailing and io_unit geometry without rebuilding. Overrides apply after `profile_name`.
 
 Helpers:

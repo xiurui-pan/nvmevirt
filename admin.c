@@ -42,8 +42,7 @@ struct wop_descriptor_host {
 	__le64 glwe_dst_addr;
 	__le64 gpu_shared_addr;
 	__le16 tlwe_words;
-	u8 glwe_words;
-	u8 reserved;
+	__le16 glwe_words;
 } __packed;
 
 struct wop_result_status_host {
@@ -95,8 +94,7 @@ struct wop_descriptor_cpu {
 	u64 glwe_dst_addr;
 	u64 gpu_shared_addr;
 	u16 tlwe_words;
-	u8 glwe_words;
-	u8 reserved;
+	u16 glwe_words;
 };
 
 struct wop_result_status_cpu {
@@ -264,8 +262,7 @@ static int wop_load_descriptor_cpu(u64 host_addr,
 	out->glwe_dst_addr = le64_to_cpu(src->glwe_dst_addr);
 	out->gpu_shared_addr = le64_to_cpu(src->gpu_shared_addr);
 	out->tlwe_words = le16_to_cpu(src->tlwe_words);
-	out->glwe_words = src->glwe_words;
-	out->reserved = src->reserved;
+	out->glwe_words = le16_to_cpu(src->glwe_words);
 	return 0;
 }
 
@@ -298,8 +295,7 @@ static void wop_descriptor_host_from_cpu(const struct wop_descriptor_cpu *cpu,
 	host->glwe_dst_addr = cpu_to_le64(cpu->glwe_dst_addr);
 	host->gpu_shared_addr = cpu_to_le64(cpu->gpu_shared_addr);
 	host->tlwe_words = cpu_to_le16(cpu->tlwe_words);
-	host->glwe_words = cpu->glwe_words;
-	host->reserved = cpu->reserved;
+	host->glwe_words = cpu_to_le16(cpu->glwe_words);
 }
 
 static void wop_result_status_host_from_cpu(const struct wop_result_status_cpu *cpu,
@@ -366,7 +362,8 @@ static void __nvmev_admin_wop_control(int eid)
 	u64 desc_host_addr;
 
 
-	if (!nvmev_vdev->host_ctrl) {
+	/* host_ctrl 未配置或 socket_path 为空时直接跳过，避免 NULL 路径也进入桥接 */
+	if (!nvmev_vdev->host_ctrl || !wop_host_ctrl_ready(nvmev_vdev->host_ctrl)) {
 		__make_cq_entry(eid, NVME_SC_SUCCESS);
 		return;
 	}

@@ -445,20 +445,52 @@ static void __reclaim_completed_reqs(void)
 	}
 }
 
+static void __complete_vendor_sync(int sqid, int cqid, int sq_entry,
+				   u16 command_id, struct nvmev_result *ret)
+{
+	struct nvmev_completion_queue *cq = (cqid > 0 && cqid <= nvmev_vdev->nr_cq)
+					    ? nvmev_vdev->cqes[cqid]
+					    : NULL;
+	struct nvme_completion *cqe;
+	int cq_head;
+
+	if (!cq)
+		return;
+
+	spin_lock(&cq->entry_lock);
+	cq_head = cq->cq_head;
+	cqe = &cq_entry(cq_head);
+
+	cqe->command_id = command_id;
+	cqe->sq_id = sqid;
+	cqe->sq_head = sq_entry;
+	cqe->status = cq->phase | (ret->status << 1);
+	cqe->result0 = ret->result0;
+	cqe->result1 = ret->result1;
+
+	if (++cq_head == cq->queue_size) {
+		cq_head = 0;
+		cq->phase = !cq->phase;
+	}
+
+	cq->cq_head = cq_head;
+	cq->interrupt_ready = true;
+	spin_unlock(&cq->entry_lock);
+
+	if (cq->irq_enabled)
+		nvmev_signal_irq(cq->irq_vector);
+}
+
 static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 {
 	struct nvmev_submission_queue *sq = nvmev_vdev->sqes[sqid];
 	unsigned long long nsecs_start = __get_wallclock();
-	struct nvme_command *cmd = &sq_entry(sq_entry);
-#if (BASE_SSD == KV_PROTOTYPE)
-	uint32_t nsid = 0; // Some KVSSD programs give 0 as nsid for KV IO
-#else
-	uint32_t nsid = cmd->common.nsid - 1;
-#endif
-	struct nvmev_ns *ns = &nvmev_vdev->ns[nsid];
+	struct nvme_command cmd_local = sq_entry(sq_entry); /* snapshot once */
+	uint32_t nsid;
+	struct nvmev_ns *ns = NULL;
 
 	struct nvmev_request req = {
-		.cmd = cmd,
+		.cmd = &cmd_local,
 		.sq_id = sqid,
 		.nsecs_start = nsecs_start,
 	};
@@ -481,15 +513,29 @@ static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 	static unsigned long long counter = 0;
 #endif
 
-	if (cmd->common.opcode >= 0xC0) {
-		if (!nvmev_csd_handle_cmd(nvmev_vdev, &req, &ret))
+	/* Vendor/CSD commands handled separately: skip ns access entirely */
+	if (cmd_local.common.opcode >= 0xC0) {
+		if (!nvmev_csd_queue_snapshot(nvmev_vdev, &cmd_local,
+					      sqid, sq->cqid, sq_entry, nsecs_start))
 			return false;
 		*io_size = 0;
-	} else if (!ns->proc_io_cmd(ns, &req, &ret)) {
-		return false;
-	} else {
-		*io_size = __cmd_io_size(&sq_entry(sq_entry).rw);
+		return true;
 	}
+
+#if (BASE_SSD == KV_PROTOTYPE)
+	nsid = 0;
+	ns = &nvmev_vdev->ns[nsid];
+#else
+	if (unlikely(cmd_local.common.nsid == 0 || cmd_local.common.nsid > nvmev_vdev->nr_ns))
+		return false;
+	nsid = cmd_local.common.nsid - 1;
+	ns = &nvmev_vdev->ns[nsid];
+#endif
+
+	if (!ns->proc_io_cmd(ns, &req, &ret))
+		return false;
+
+	*io_size = __cmd_io_size(&sq_entry(sq_entry).rw);
 
 #ifdef PERF_DEBUG
 	prev_clock2 = local_clock();
@@ -538,15 +584,20 @@ int nvmev_proc_io_sq(int sqid, int new_db, int old_db)
 
 	for (seq = 0; seq < num_proc; seq++) {
 		size_t io_size;
+		u8 opcode = sq_entry(sq_entry).common.opcode; /* capture before advancing */
+
 		if (!__nvmev_proc_io(sqid, sq_entry, &io_size))
 			break;
 
 		if (++sq_entry == sq->queue_size) {
 			sq_entry = 0;
 		}
-		sq->stat.nr_dispatched++;
-		sq->stat.nr_in_flight++;
-		sq->stat.total_io += io_size;
+		/* Vendor (opcode>=0xC0) completes synchronously; skip inflight stats */
+		if (opcode < 0xC0) {
+			sq->stat.nr_dispatched++;
+			sq->stat.nr_in_flight++;
+			sq->stat.total_io += io_size;
+		}
 	}
 	sq->stat.nr_dispatch++;
 	sq->stat.max_nr_in_flight = max_t(int, sq->stat.max_nr_in_flight, sq->stat.nr_in_flight);
@@ -559,23 +610,38 @@ void nvmev_proc_io_cq(int cqid, int new_db, int old_db)
 {
 	struct nvmev_completion_queue *cq = nvmev_vdev->cqes[cqid];
 	int i;
-	for (i = old_db; i != new_db; i++) {
+	int processed = 0;
+	int qsize;
+
+	if (!cq)
+		return;
+
+	qsize = cq->queue_size;
+	if (unlikely(qsize <= 0))
+		return;
+
+	/* Normalize doorbell values in case host writes out-of-range numbers */
+	if (new_db >= qsize || new_db < 0)
+		new_db = ((new_db % qsize) + qsize) % qsize;
+	if (old_db >= qsize || old_db < 0)
+		old_db = ((old_db % qsize) + qsize) % qsize;
+
+	for (i = old_db; i != new_db && processed < qsize; processed++) {
 		int sqid = cq_entry(i).sq_id;
-		if (i >= cq->queue_size) {
-			i = -1;
-			continue;
-		}
+		struct nvmev_submission_queue *sq = NULL;
 
-		/* Should check the validity here since SPDK deletes SQ immediately
-		 * before processing associated CQes */
-		if (!nvmev_vdev->sqes[sqid]) continue;
+		if (sqid > 0 && sqid <= nvmev_vdev->nr_sq)
+			sq = nvmev_vdev->sqes[sqid];
 
-		nvmev_vdev->sqes[sqid]->stat.nr_in_flight--;
+		/* CSD vendor命令未增加 in_flight，这里只在正值时递减，防止负计数 */
+		if (sq && sq->stat.nr_in_flight > 0)
+			sq->stat.nr_in_flight--;
+
+		if (++i >= qsize)
+			i = 0;
 	}
 
-	cq->cq_tail = new_db - 1;
-	if (new_db == -1)
-		cq->cq_tail = cq->queue_size - 1;
+	cq->cq_tail = (new_db + qsize - 1) % qsize;
 }
 
 static void __fill_cq_result(struct nvmev_io_work *w)
@@ -685,13 +751,22 @@ static int nvmev_io_worker(void *data)
 			}
 
 			if (w->nsecs_target <= curr_nsecs) {
+				struct nvmev_completion_queue *cq_complete =
+					(w->cqid > 0 && w->cqid <= nvmev_vdev->nr_cq) ?
+					nvmev_vdev->cqes[w->cqid] : NULL;
+
 				if (w->is_internal) {
 #if (SUPPORTED_SSD_TYPE(CONV) || SUPPORTED_SSD_TYPE(ZNS))
 					buffer_release((struct buffer *)w->write_buffer,
 						       w->buffs_to_release);
 #endif
 				} else {
-					__fill_cq_result(w);
+					/* If CQ was torn down during reset, drop the result safely */
+					if (cq_complete)
+						__fill_cq_result(w);
+					else
+						NVMEV_ERROR("io_worker: cqid=%d missing, dropping cqe cmd_id=0x%x sqid=%d\n",
+							    w->cqid, w->command_id, w->sqid);
 				}
 
 				NVMEV_DEBUG_VERBOSE("%s: completed %u, %d %d %d\n", worker->thread_name, curr,

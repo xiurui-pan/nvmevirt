@@ -134,24 +134,30 @@ static int wop_host_ctrl_command_locked(struct wop_host_ctrl *ctrl,
 					char *response,
 					size_t response_len)
 {
-	int ret;
+	int ret = 0;
+	int attempt;
 
-	ret = wop_host_ctrl_connect_locked(ctrl);
-	if (ret < 0)
-		return ret;
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = wop_host_ctrl_connect_locked(ctrl);
+		if (ret < 0)
+			break;
 
-	ret = wop_host_ctrl_send_locked(ctrl, payload, payload_len);
-	if (ret < 0)
-		goto drop;
+		ret = wop_host_ctrl_send_locked(ctrl, payload, payload_len);
+		if (ret < 0) {
+			wop_host_ctrl_close_locked(ctrl);
+			continue;
+		}
 
-	ret = wop_host_ctrl_recv_line_locked(ctrl, response, response_len);
-	if (ret < 0)
-		goto drop;
+		ret = wop_host_ctrl_recv_line_locked(ctrl, response,
+						     response_len);
+		if (ret < 0) {
+			wop_host_ctrl_close_locked(ctrl);
+			continue;
+		}
 
-	return 0;
+		return 0;
+	}
 
-drop:
-	wop_host_ctrl_close_locked(ctrl);
 	return ret;
 }
 
@@ -215,11 +221,7 @@ void wop_host_ctrl_destroy(struct wop_host_ctrl *ctrl)
 
 bool wop_host_ctrl_ready(const struct wop_host_ctrl *ctrl)
 {
-	/*
-	 * Ready should reflect configurability, not an active connection: each
-	 * operation opens and closes its own socket. Treat a valid socket_path
-	 * as “ready” so higher层调用不会因为未建立持久连接而直接跳过 host_ctrl。
-	 */
+	/* 仅当 socket_path 非空时视为可用，避免 (null) 也走 host_ctrl 路径 */
 	return ctrl && ctrl->socket_path[0];
 }
 
@@ -243,6 +245,11 @@ static int parse_hex_field(const char *response, const char *key, u64 *value)
 	pos = strstr(response, key);
 	if (!pos)
 		return -ENOENT;
+
+	/* Move past key to the value */
+	pos = strchr(pos, ':');
+	if (!pos)
+		return -EINVAL;
 
 	begin = strchr(pos, '"');
 	if (!begin)
@@ -384,6 +391,7 @@ int wop_host_ctrl_mem_read(struct wop_host_ctrl *ctrl,
 	char response[256];
 	int len;
 	int ret;
+	int attempt;
 	int idx;
 
 	if (!ctrl || !out_qwords)
@@ -397,11 +405,17 @@ int wop_host_ctrl_mem_read(struct wop_host_ctrl *ctrl,
 		return -E2BIG;
 
 	mutex_lock(&ctrl->lock);
-	ret = wop_host_ctrl_command_locked(ctrl, payload, len,
-					   response, sizeof(response));
-	if (!ret && !response_ok(response))
-		ret = -EIO;
-	if (!ret) {
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = wop_host_ctrl_command_locked(ctrl, payload, len,
+						   response, sizeof(response));
+		if (ret)
+			goto retry;
+
+		if (!response_ok(response)) {
+			ret = -EIO;
+			goto retry;
+		}
+
 		for (idx = 0; idx < 4; idx++) {
 			char key[16];
 			u64 value;
@@ -409,9 +423,15 @@ int wop_host_ctrl_mem_read(struct wop_host_ctrl *ctrl,
 			snprintf(key, sizeof(key), "\"data%d\"", idx);
 			ret = parse_hex_field(response, key, &value);
 			if (ret)
-				break;
+				goto retry;
 			out_qwords[idx] = value;
 		}
+		ret = 0;
+		break;
+retry:
+		NVMEV_ERROR("host_ctrl mem_read attempt %d failed rc=%d resp='%s'\n",
+			    attempt + 1, ret, response);
+		wop_host_ctrl_close_locked(ctrl);
 	}
 	mutex_unlock(&ctrl->lock);
 	return ret;
