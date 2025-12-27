@@ -2,6 +2,7 @@
 
 #include <linux/pci.h>
 #include <linux/irq.h>
+#include <linux/mm.h>
 #include <linux/version.h>
 
 #include <linux/percpu-defs.h>
@@ -172,8 +173,15 @@ bool nvmev_proc_bars(void)
 			goto out;
 		}
 
+		NVMEV_INFO("admin ASQ update: 0x%llx -> 0x%llx\n", old_bar->asq, bar->u_asq);
 		NVMEV_DEBUG("%s: asq 0x%llx -> 0x%llx\n", __func__, old_bar->asq, bar->u_asq);
 		old_bar->asq = bar->u_asq;
+
+		if (!pfn_valid(bar->u_asq >> PAGE_SHIFT)) {
+			NVMEV_ERROR("admin ASQ pfn invalid: asq=0x%llx pfn=0x%llx\n",
+				    bar->u_asq, bar->u_asq >> PAGE_SHIFT);
+			goto out;
+		}
 
 		if (queue->nvme_sq) {
 			kfree(queue->nvme_sq);
@@ -202,8 +210,15 @@ bool nvmev_proc_bars(void)
 			goto out;
 		}
 
+		NVMEV_INFO("admin ACQ update: 0x%llx -> 0x%llx\n", old_bar->acq, bar->u_acq);
 		NVMEV_DEBUG("%s: acq 0x%llx -> 0x%llx\n", __func__, old_bar->acq, bar->u_acq);
 		old_bar->acq = bar->u_acq;
+
+		if (!pfn_valid(bar->u_acq >> PAGE_SHIFT)) {
+			NVMEV_ERROR("admin ACQ pfn invalid: acq=0x%llx pfn=0x%llx\n",
+				    bar->u_acq, bar->u_acq >> PAGE_SHIFT);
+			goto out;
+		}
 
 		if (queue->nvme_cq) {
 			kfree(queue->nvme_cq);

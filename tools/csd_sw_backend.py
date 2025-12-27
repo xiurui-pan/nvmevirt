@@ -3,9 +3,12 @@
 Software backend for nvmevirt CSD (vendor opcode 0xC0).
 
 It speaks the same JSON line protocol as wop_host_ctrl.* and executes
-TFHE WoPBS on the host CPU using `cpu_reference_runner`, reading TLWE
-from PRP1 physical address and writing GLWE back to PRP2 physical
-address via /dev/mem.
+TFHE WoPBS via one of the supported engines:
+- CPU engine: `cpu_reference_runner` (host CPU baseline)
+- GPU engine: `gpu_runtime_service` (UNIX socket bridge)
+
+It reads TLWE from PRP1 physical address (or nvmevirt fallback staging)
+and writes GLWE back to the physical destination address via /dev/mem.
 
 Requirements:
 - Run as root (needs /dev/mem).
@@ -48,6 +51,11 @@ WOP_STATUS_ERROR = 0x8000_0000
 
 WORD_BYTES = 8  # torus64
 
+# gpu_runtime_service IPC (see sw/gpu_runtime_service/include/gpu_runtime/ipc.hpp)
+GPU_CMD_SUBMIT_DESCRIPTOR = 0x5750_4F30  # 'WPO0'
+SUBMIT_REQUEST_FMT = "<IIHBBIIIQQQIIII"  # 64 bytes, matches alignas(8) SubmitRequest
+SUBMIT_RESPONSE_FMT = "<IIQIIQQII"       # 48 bytes, matches alignas(8) SubmitResponse
+
 
 def _qwords_to_bytes(qwords: List[int]) -> bytes:
     return b"".join(struct.pack("<Q", q & 0xFFFF_FFFF_FFFF_FFFF) for q in qwords)
@@ -73,20 +81,36 @@ class Descriptor:
 class CsdBackend:
     def __init__(self, args: argparse.Namespace):
         self.socket_path = args.socket
+        self.engine = args.engine
         self.keyset = Path(args.keyset).resolve()
         self.cpu_runner = Path(args.cpu_runner).resolve()
+        self.gpu_socket = args.gpu_socket
+        self.gpu_timeout = args.gpu_timeout
         self.keep_temp = args.keep_temp
         self.keep_outputs = args.keep_outputs
         self.timeout = args.runner_timeout
         self.prewarm = args.prewarm
         self.mem_fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
         self.mem_page = mmap.PAGESIZE
-        self.desc_slots: Dict[int, bytes] = {}
-        self.status_slots: Dict[int, bytes] = {}
+        # Host_ctrl "TB" memory is 4x u64 qwords per address (32B).
+        # IMPORTANT: Values are stored as qwords in the same order/layout
+        # as nvmevirt's wop_pack_{desc,status}_qwords() (SV packed layout).
+        self.tb_mem: Dict[int, bytes] = {}
+        self.tb_mem_lock = threading.Lock()
         self.slot_cmd_id: Dict[int, int] = {}
         self._listen_sock: Optional[socket.socket] = None
         self._client_sock: Optional[socket.socket] = None
         self._prewarmed = False
+
+    def _tb_write_qwords(self, addr: int, qwords: List[int]) -> None:
+        buf = _qwords_to_bytes(qwords).ljust(32, b"\x00")
+        with self.tb_mem_lock:
+            self.tb_mem[addr] = buf
+
+    def _tb_read_qwords(self, addr: int) -> List[int]:
+        with self.tb_mem_lock:
+            buf = self.tb_mem.get(addr, b"\x00" * 32)
+        return _bytes_to_qwords(buf.ljust(32, b"\x00"))
 
     # --- JSON protocol handlers ---
     def handle_ping(self) -> dict:
@@ -107,28 +131,14 @@ class CsdBackend:
     def handle_mem_write(self, payload: dict) -> dict:
         addr = int(payload["addr"])
         qwords = [int(payload[f"data{i}"], 0) for i in range(4)]
-        buf = _qwords_to_bytes(qwords)
-        slot = (addr - TB_DESC_BASE_ADDR) // TB_ENTRY_STRIDE_BYTES
-        if TB_DESC_BASE_ADDR <= addr < TB_DESC_BASE_ADDR + TB_ENTRY_STRIDE_BYTES * 16:
-            slot = (addr - TB_DESC_BASE_ADDR) // TB_ENTRY_STRIDE_BYTES
-            self.desc_slots[slot] = buf
-        elif TB_STATUS_BASE_ADDR <= addr < TB_STATUS_BASE_ADDR + TB_ENTRY_STRIDE_BYTES * 16:
-            slot = (addr - TB_STATUS_BASE_ADDR) // TB_ENTRY_STRIDE_BYTES
-            self.status_slots[slot] = buf
-        else:
-            logging.error("mem_write addr 0x%x out of range", addr)
-            return {"status": "error", "reason": "addr_range"}
+        # Store by address (do NOT infer desc/status region by range:
+        # TB_DESC_BASE_ADDR/TB_STATUS_BASE_ADDR overlap when treated as bytes).
+        self._tb_write_qwords(addr, qwords)
         return {"status": "ok"}
 
     def handle_mem_read(self, payload: dict) -> dict:
         addr = int(payload["addr"])
-        if addr >= TB_STATUS_BASE_ADDR:
-            slot = (addr - TB_STATUS_BASE_ADDR) // TB_ENTRY_STRIDE_BYTES
-            buf = self.status_slots.get(slot, b"\x00" * 32)
-        else:
-            slot = (addr - TB_DESC_BASE_ADDR) // TB_ENTRY_STRIDE_BYTES
-            buf = self.desc_slots.get(slot, b"\x00" * 32)
-        q = _bytes_to_qwords(buf.ljust(32, b"\x00"))
+        q = self._tb_read_qwords(addr)
         resp = {
             "status": "ok",
             "data0": f"0x{q[0]:016x}",
@@ -136,7 +146,7 @@ class CsdBackend:
             "data2": f"0x{q[2]:016x}",
             "data3": f"0x{q[3]:016x}",
         }
-        logging.info("mem_read slot=%d addr=0x%x resp=%s", slot, addr, resp)
+        logging.debug("mem_read addr=0x%x resp=%s", addr, resp)
         return resp
 
     def handle_set_status(self, payload: dict) -> dict:
@@ -147,20 +157,43 @@ class CsdBackend:
 
     # --- Doorbell compute path ---
     def _parse_descriptor(self, slot: int) -> Optional[Descriptor]:
-        buf = self.desc_slots.get(slot)
-        if not buf:
+        desc_addr = TB_DESC_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
+        q0, q1, q2, q3 = self._tb_read_qwords(desc_addr)
+        if q0 == 0 and q1 == 0 and q2 == 0 and q3 == 0:
             return None
-        # Matches struct wop_descriptor_host packed layout
-        fields = struct.unpack("<HBBQQQHH", buf[:32])
+
+        # Match nvmevirt wop_pack_desc_qwords() SV packed layout:
+        # q0: gpu_shared_addr[23:0] @ [63:40], tlwe_words @ [39:24], glwe_words @ [23:8], flags @ [7:0]
+        # q1: glwe_dst_addr[23:0] @ [63:40], gpu_shared_addr[63:24] @ [39:0]
+        # q2: tlwe_src_addr[23:0] @ [63:40], glwe_dst_addr[63:24] @ [39:0]
+        # q3: cmd_id @ [63:48], mode @ [47:46], tlwe_src_addr[63:24] @ [39:0]
+        cmd_id = (q3 >> 48) & 0xFFFF
+        mode = (q3 >> 46) & 0x3
+        flags = q0 & 0xFF
+        glwe_words = (q0 >> 8) & 0xFFFF
+        tlwe_words = (q0 >> 24) & 0xFFFF
+
+        gpu_shared_low24 = (q0 >> 40) & 0xFFFFFF
+        gpu_shared_high40 = q1 & 0xFFFFFFFFFF
+        gpu_shared_addr = gpu_shared_low24 | (gpu_shared_high40 << 24)
+
+        glwe_low24 = (q1 >> 40) & 0xFFFFFF
+        glwe_high40 = q2 & 0xFFFFFFFFFF
+        glwe_dst_addr = glwe_low24 | (glwe_high40 << 24)
+
+        tlwe_low24 = (q2 >> 40) & 0xFFFFFF
+        tlwe_high40 = q3 & 0xFFFFFFFFFF
+        tlwe_src_addr = tlwe_low24 | (tlwe_high40 << 24)
+
         return Descriptor(
-            cmd_id=fields[0],
-            mode=fields[1],
-            flags=fields[2],
-            tlwe_src_addr=fields[3],
-            glwe_dst_addr=fields[4],
-            gpu_shared_addr=fields[5],
-            tlwe_words=fields[6],
-            glwe_words=fields[7],
+            cmd_id=int(cmd_id),
+            mode=int(mode),
+            flags=int(flags),
+            tlwe_src_addr=int(tlwe_src_addr),
+            glwe_dst_addr=int(glwe_dst_addr),
+            gpu_shared_addr=int(gpu_shared_addr),
+            tlwe_words=int(tlwe_words),
+            glwe_words=int(glwe_words),
         )
 
     def _run_cpu_reference(self, desc: Descriptor) -> Tuple[Path, Path, float]:
@@ -203,6 +236,95 @@ class CsdBackend:
 
         return tmp_tlwe, tmp_glwe, elapsed
 
+    def _gpu_send_all(self, sock: socket.socket, data: bytes) -> None:
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            chunk = sock.send(view[sent:])
+            if chunk <= 0:
+                raise RuntimeError("gpu_runtime_service send failed")
+            sent += chunk
+
+    def _gpu_recv_exact(self, sock: socket.socket, size: int) -> bytes:
+        buf = bytearray(size)
+        view = memoryview(buf)
+        recvd = 0
+        while recvd < size:
+            chunk = sock.recv(size - recvd)
+            if not chunk:
+                raise RuntimeError("gpu_runtime_service recv failed")
+            view[recvd:recvd + len(chunk)] = chunk
+            recvd += len(chunk)
+        return bytes(buf)
+
+    def _run_gpu_service(self, desc: Descriptor, tlwe_data: bytes) -> Tuple[bytes, int, int, int]:
+        tlwe_bytes = desc.tlwe_words * WORD_BYTES
+        glwe_bytes = desc.glwe_words * WORD_BYTES
+        if len(tlwe_data) < tlwe_bytes:
+            raise RuntimeError(f"TLWE payload too short: got={len(tlwe_data)} need={tlwe_bytes}")
+
+        req = struct.pack(
+            SUBMIT_REQUEST_FMT,
+            GPU_CMD_SUBMIT_DESCRIPTOR,
+            0,  # padding for 8B alignment
+            desc.cmd_id & 0xFFFF,
+            desc.mode & 0xFF,
+            desc.flags & 0xFF,
+            int(desc.tlwe_words) & 0xFFFF_FFFF,
+            int(desc.glwe_words) & 0xFFFF_FFFF,
+            0,
+            int(desc.tlwe_src_addr) & 0xFFFF_FFFF_FFFF_FFFF,
+            int(desc.glwe_dst_addr) & 0xFFFF_FFFF_FFFF_FFFF,
+            int(desc.gpu_shared_addr) & 0xFFFF_FFFF_FFFF_FFFF,
+            int(tlwe_bytes) & 0xFFFF_FFFF,
+            int(glwe_bytes) & 0xFFFF_FFFF,
+            0,
+            0,
+        )
+
+        start_ns = int(time.time() * 1e9)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(float(self.gpu_timeout))
+            sock.connect(self.gpu_socket)
+            self._gpu_send_all(sock, req)
+            self._gpu_send_all(sock, tlwe_data[:tlwe_bytes])
+            if glwe_bytes > 0:
+                self._gpu_send_all(sock, b"\x00" * glwe_bytes)
+
+            resp_raw = self._gpu_recv_exact(sock, struct.calcsize(SUBMIT_RESPONSE_FMT))
+            status_code, error_code, latency_ns, resp_glwe_bytes, golden_mismatch, woks_ns, ks_ns, seq_no, outstanding = struct.unpack(
+                SUBMIT_RESPONSE_FMT, resp_raw
+            )
+            if status_code != 0:
+                raise RuntimeError(f"gpu_runtime_service failed status_code={status_code} error_code={error_code}")
+            if resp_glwe_bytes > glwe_bytes:
+                raise RuntimeError(f"gpu_runtime_service glwe_bytes too large: got={resp_glwe_bytes} expect<={glwe_bytes}")
+
+            glwe_payload = b""
+            if resp_glwe_bytes > 0:
+                glwe_payload = self._gpu_recv_exact(sock, resp_glwe_bytes)
+
+        end_ns = int(time.time() * 1e9)
+        latency_fallback_ns = max(0, end_ns - start_ns)
+        latency_reported_ns = int(latency_ns) if int(latency_ns) > 0 else latency_fallback_ns
+
+        if int(golden_mismatch) != 0:
+            logging.warning(
+                "gpu_runtime_service golden_mismatch=%d cmd=%d mode=%d tlwe=%d glwe=%d",
+                int(golden_mismatch),
+                desc.cmd_id,
+                desc.mode,
+                desc.tlwe_words,
+                desc.glwe_words,
+            )
+
+        if len(glwe_payload) < glwe_bytes:
+            glwe_payload = glwe_payload.ljust(glwe_bytes, b"\x00")
+        elif len(glwe_payload) > glwe_bytes:
+            glwe_payload = glwe_payload[:glwe_bytes]
+
+        return glwe_payload, latency_reported_ns, int(error_code), int(golden_mismatch)
+
     def _ensure_prewarm(self) -> None:
         if self._prewarmed or not self.prewarm:
             return
@@ -221,9 +343,19 @@ class CsdBackend:
         page_off = phys_addr % self.mem_page
         base = phys_addr - page_off
         span = page_off + length
-        with mmap.mmap(self.mem_fd, span, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ, offset=base) as mm:  # type: ignore[arg-type]
-            mm.seek(page_off)
-            return mm.read(length)
+        attempts = 0
+        while True:
+            try:
+                with mmap.mmap(self.mem_fd, span, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ, offset=base) as mm:  # type: ignore[arg-type]
+                    mm.seek(page_off)
+                    return mm.read(length)
+            except BlockingIOError:
+                attempts += 1
+                if attempts > 3:
+                    break
+                time.sleep(0.01)
+        # fallback: direct pread (may be slower but avoids mmap EAGAIN)
+        return os.pread(self.mem_fd, length, phys_addr)
 
     def _write_phys(self, phys_addr: int, data: bytes) -> None:
         page_off = phys_addr % self.mem_page
@@ -246,68 +378,92 @@ class CsdBackend:
 
     def _on_doorbell(self, cmd_id: int, mode: int) -> None:
         slot = cmd_id & 0xF  # ring capacity 16
-        desc = self._parse_descriptor(slot)
+        desc = None
+        for _ in range(20):
+            desc = self._parse_descriptor(slot)
+            if desc:
+                break
+            time.sleep(0.001)
         if not desc:
-            logging.error("doorbell cmd_id=%d but no descriptor; slots=%s", cmd_id, list(self.desc_slots.keys()))
+            logging.error("doorbell cmd_id=%d but no descriptor at slot=%d", cmd_id, slot)
             return
+
+        if desc.cmd_id != cmd_id:
+            logging.warning("descriptor cmd_id mismatch: doorbell=%d desc=%d slot=%d; using doorbell cmd_id",
+                            cmd_id, desc.cmd_id, slot)
+            desc.cmd_id = cmd_id
+        if desc.mode != mode:
+            logging.warning("descriptor mode mismatch: doorbell=%d desc=%d slot=%d; using doorbell mode",
+                            mode, desc.mode, slot)
+            desc.mode = mode
+
         logging.info("doorbell cmd_id=%d slot=%d mode=%d tlwe=%d glwe=%d tlwe_addr=0x%x glwe_addr=0x%x",
                      cmd_id, slot, desc.mode, desc.tlwe_words, desc.glwe_words,
                      desc.tlwe_src_addr, desc.glwe_dst_addr)
-        self.slot_cmd_id[slot] = desc.cmd_id
-        # Mark PENDING immediately so kernel can poll
-        pending = struct.pack(
-            "<QQIIHHi",
+        self.slot_cmd_id[slot] = cmd_id
+
+        # Mark PENDING immediately so nvmevirt can poll (SV packed status qwords).
+        status_addr = TB_STATUS_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
+        pending_qwords = [
+            (cmd_id & 0xFFFF) << 48,
+            int(WOP_STATUS_PENDING) & 0xFFFF_FFFF,
+            0,
             int(time.time() * 1e9),
-            0,
-            0,
-            WOP_STATUS_PENDING,
-            desc.cmd_id,
-            0,
-            0,
-        )
-        self.status_slots[slot] = pending.ljust(32, b"\x00")
+        ]
+        self._tb_write_qwords(status_addr, pending_qwords)
         try:
-            tmp_tlwe, tmp_glwe, elapsed_ns = self._run_cpu_reference(desc)
-            glwe_data = tmp_glwe.read_bytes()
-            self._write_phys(desc.glwe_dst_addr, glwe_data[: desc.glwe_words * WORD_BYTES])
+            elapsed_ns = 0
+            golden_mismatch = 0
+            error_code = 0
+            if self.engine == "gpu":
+                tlwe_bytes = desc.tlwe_words * WORD_BYTES
+                tlwe_data = self._read_phys(desc.tlwe_src_addr, tlwe_bytes)
+                glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_gpu_service(desc, tlwe_data)
+                if self.keep_outputs:
+                    Path(f"/tmp/csd_tlwe_{desc.cmd_id}.bin").write_bytes(tlwe_data)
+                    Path(f"/tmp/csd_glwe_{desc.cmd_id}.bin").write_bytes(glwe_data)
+                self._write_phys(desc.glwe_dst_addr, glwe_data[: desc.glwe_words * WORD_BYTES])
+            else:
+                tmp_tlwe, tmp_glwe, elapsed_ns = self._run_cpu_reference(desc)
+                glwe_data = tmp_glwe.read_bytes()
+                self._write_phys(desc.glwe_dst_addr, glwe_data[: desc.glwe_words * WORD_BYTES])
             if self.slot_cmd_id.get(slot) != desc.cmd_id:
                 logging.warning("slot %d cmd_id=%d stale complete (current=%s), skip status update",
                                 slot, desc.cmd_id, self.slot_cmd_id.get(slot))
                 return
-            status = struct.pack(
-                "<QQIIHHi",
-                int(time.time() * 1e9),  # timestamp
-                int(elapsed_ns),
-                0,  # error_code
-                WOP_STATUS_COMPLETE,
-                desc.cmd_id,
-                0,
-                0,
-            )
-            self.status_slots[slot] = status.ljust(32, b"\x00")
+            status_word = WOP_STATUS_COMPLETE
+            if golden_mismatch != 0:
+                status_word = WOP_STATUS_ERROR
+                error_code = golden_mismatch & 0xFFFF_FFFF
+            if error_code != 0:
+                status_word = WOP_STATUS_ERROR
+            status_qwords = [
+                (int(desc.cmd_id) & 0xFFFF) << 48,
+                ((int(error_code) & 0xFFFF_FFFF) << 32) | (int(status_word) & 0xFFFF_FFFF),
+                int(elapsed_ns) & 0xFFFF_FFFF_FFFF_FFFF,
+                int(time.time() * 1e9) & 0xFFFF_FFFF_FFFF_FFFF,
+            ]
+            self._tb_write_qwords(status_addr, status_qwords)
             logging.info(
-                "cmd=%d mode=%d tlwe=%d glwe=%d latency_ns=%.0f OK",
+                "engine=%s cmd=%d mode=%d tlwe=%d glwe=%d latency_ns=%d golden_mismatch=%d status=0x%08x",
+                self.engine,
                 desc.cmd_id,
                 desc.mode,
                 desc.tlwe_words,
                 desc.glwe_words,
-                elapsed_ns,
+                int(elapsed_ns),
+                int(golden_mismatch),
+                status_word,
             )
-            if self.keep_outputs:
-                logging.info("kept TLWE=%s GLWE=%s", tmp_tlwe, tmp_glwe)
         except Exception as exc:  # noqa: BLE001
             logging.exception("doorbell cmd_id=%d failed: %s", cmd_id, exc)
-            status = struct.pack(
-                "<QQIIHHi",
+            status_qwords = [
+                (int(desc.cmd_id) & 0xFFFF) << 48,
+                (1 << 32) | int(WOP_STATUS_ERROR),
+                0,
                 int(time.time() * 1e9),
-                0,
-                1,
-                WOP_STATUS_ERROR,
-                desc.cmd_id,
-                0,
-                0,
-            )
-            self.status_slots[slot] = status.ljust(32, b"\x00")
+            ]
+            self._tb_write_qwords(status_addr, status_qwords)
 
     # --- Server loop ---
     def serve(self) -> None:
@@ -381,9 +537,26 @@ def parse_args() -> argparse.Namespace:
         help="TFHE keyset file",
     )
     parser.add_argument(
+        "--engine",
+        choices=["cpu", "gpu"],
+        default="cpu",
+        help="Computation engine: cpu=cpu_reference_runner, gpu=gpu_runtime_service (default: cpu)",
+    )
+    parser.add_argument(
         "--cpu-runner",
         default="../hpu_fpga_fin/sw/gpu_runtime_service/build/cpu_reference_runner",
         help="cpu_reference_runner binary",
+    )
+    parser.add_argument(
+        "--gpu-socket",
+        default=os.environ.get("WOP_GPU_RUNTIME_SOCKET", "/tmp/wop_gpu_runtime.sock"),
+        help="gpu_runtime_service socket path (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--gpu-timeout",
+        type=int,
+        default=120,
+        help="Timeout seconds for gpu_runtime_service request (default: 120)",
     )
     parser.add_argument(
         "--runner-timeout",

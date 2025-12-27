@@ -19,12 +19,12 @@ Future work will wire vendor-specific commands (0xC0+) to the bridge so that NVM
 
 - Kernel module accepts `profile_name=d7p5510` to approximate Intel D7-P5510 latency/bandwidth (seq R~6.5GB/s, W~3.4GB/s, 4K R typ ~82µs, W typ ~15µs). Defaults remain unchanged if not set; you may also set `profile_overrides="rd=...,rt=...,rtail=...,wd=...,wt=...,wtail=...,units=...,shift=..."` to tweak timings at load time.
 - Vendor-specific opcode `0xC0` is consumed by the in-kernel CSD engine. Command layout: `cdw10[15:0]=tlwe_words`, `cdw10[31:16]=glwe_words`, `cdw11[1:0]=mode(0=VP/CB,1=BE,2=CB)`, `cdw11[7]=step5_only`, optional `cdw12` adds extra cycles. Lengths are clamped to RTL defaults (VP 20500, BE 1025, step5-only 513; result max 2049). PRP1/PRP2 carry TLWE source and GLWE destination; data copy is enabled (no `skip_copy`), so buffers in the reserved memmap will be read/written as on real hardware. Engine models a fixed 256-cycle flush plus 5ns/cycle fabric and sets completion latency accordingly.
-- Host-control bridge: if `host_ctrl_socket_path` is set, a descriptor/status doorbell is issued to `/tmp/wop_host_ctrl.sock` (default in tools). Bounce buffers now live in the memmap storage window (memmap_start + 1MB) to avoid clobbering NVMe BAR/doorbells; PRP2 inside the memmap is used directly when possible. A software backend (`tools/csd_sw_backend.py`) mirrors the JSON protocol, pulls TLWE from PRP1 via `/dev/mem`, runs `cpu_reference_runner`, and writes GLWE back to PRP2. Run as root:
+- Host-control bridge: if `host_ctrl_socket_path` is set, a descriptor/status doorbell is issued to `/tmp/wop_host_ctrl.sock` (default in tools). Bounce buffers now live in the memmap storage window (memmap_start + 1MB) to avoid clobbering NVMe BAR/doorbells; PRP2 inside the memmap is used directly when possible. Important: do not write TLWE payload at `memmap_start` (first 1MB is BAR/doorbells/MSI-X); stage it in the storage window (e.g. `memmap_start+2MB`). A software backend (`tools/csd_sw_backend.py`) mirrors the JSON protocol, pulls TLWE from PRP1 via `/dev/mem`, runs `cpu_reference_runner`, and writes GLWE back to PRP2. Run as root:
   ```bash
   sudo ./tools/csd_sw_backend.py \
     --socket /tmp/wop_host_ctrl.sock \
     --keyset ../hpu_fpga_fin/tmp_assets/wop_keyset.bin \
-    --cpu-runner ../hpu_fpga_fin/sw/gpu_runtime_service/build/cpu_reference_runner
+    --cpu-runner ../hpu_fpga_fin/sw/gpu_runtime_service/build-clean/cpu_reference_runner
   ```
   Ensure `host_ctrl_socket_path=/tmp/wop_host_ctrl.sock` is passed when loading `nvmev.ko`. This backend is a drop-in for early end-to-end validation; GPU/P2P paths remain unchanged.
 - Quick e2e (CPU backend): prepare TLWE data, then run
@@ -38,7 +38,7 @@ Future work will wire vendor-specific commands (0xC0+) to the bridge so that NVM
 
 Helpers:
 - `tools/fio_d7p5510.fio` — fio job set mirroring the calibration mix (QD1/32 randread, randwrite, 128K seq R/W).
-- `tools/csd_vendor_test.sh` — sends a vendor 0xC0 admin-passthru via nvme-cli; environment variables TLWE_WORDS/GLWE_WORDS/MODE/FLAGS/EXTRA_CYCLES adjust payload.
+- `tools/csd_vendor_test.sh` — sends a vendor 0xC0 io-passthru via nvme-cli; environment variables TLWE_WORDS/GLWE_WORDS/MODE/FLAGS/EXTRA_CYCLES adjust payload.
 
 Prerequisite (official path): reserve a physical memory chunk for BAR/storage, e.g. append to GRUB:
 ```
