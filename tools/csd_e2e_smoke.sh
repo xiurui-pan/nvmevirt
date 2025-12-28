@@ -109,16 +109,17 @@ if [ -n "$GOLDEN" ] && [ ! -f "$GOLDEN" ]; then
 fi
 
 cleanup() {
-  sudo pkill -f csd_sw_backend.py >/dev/null 2>&1 || true
-  pkill -f csd_sw_backend.py >/dev/null 2>&1 || true
+  # NOTE: use "[c]md" regex trick to avoid pkill matching/killing itself (bash would print "Killed ...").
+  sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
+  pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
   if [ -n "${GPU_SERVICE_PID:-}" ]; then
     kill "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
     sleep 0.2
     kill -9 "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
   fi
   # Be brutal: lingering gpu_runtime_service instances will accumulate VRAM and eventually OOM.
-  sudo pkill -9 -f "gpu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-  pkill -9 -f "gpu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+  sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+  pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
   if [ -n "${DMESG_NEW_FILE:-}" ] && [ -f "$DMESG_NEW_FILE" ]; then
     rm -f "$DMESG_NEW_FILE" >/dev/null 2>&1 || true
   fi
@@ -165,8 +166,8 @@ if [ "$ENGINE" = "gpu" ]; then
   echo "[2/6] Start gpu_runtime_service (socket: $GPU_SOCKET)"
   sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
   sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
-  sudo pkill -9 -f "gpu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-  pkill -9 -f "gpu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+  sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+  pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
 
   export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$KEYSET}"
   export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$KEYSET}"
@@ -192,7 +193,7 @@ else
 fi
 
 echo "[3/6] Start software backend (ENGINE=$ENGINE)"
-sudo pkill -f csd_sw_backend.py >/dev/null 2>&1 || true
+sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
 sudo rm -f /tmp/wop_host_ctrl.sock >/dev/null 2>&1 || true
 sudo rm -f "$BACKEND_LOG" >/dev/null 2>&1 || true
 : > "$BACKEND_LOG"
