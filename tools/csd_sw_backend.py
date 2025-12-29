@@ -29,7 +29,7 @@ import struct
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import threading
 from typing import Dict, List, Optional, Tuple
@@ -52,6 +52,14 @@ WOP_STATUS_ERROR = 0x8000_0000
 WORD_BYTES = 8  # torus64
 FLAG_STEP5_ONLY = 0x80
 FLAG_STEP4_ONLY = 0x40
+# CircuitBootstrap Step4 output is LWE(lvl2): (n_lvl2 + 1) torus64 words.
+CB_STEP4_WORDS = 2049
+
+
+def _pad_payload(payload: bytes, target_bytes: int) -> bytes:
+    if len(payload) >= target_bytes:
+        return payload[:target_bytes]
+    return payload + (b"\x00" * (target_bytes - len(payload)))
 
 # gpu_runtime_service IPC (see sw/gpu_runtime_service/include/gpu_runtime/ipc.hpp)
 GPU_CMD_SUBMIT_DESCRIPTOR = 0x5750_4F30  # 'WPO0'
@@ -458,19 +466,31 @@ class CsdBackend:
             if self.engine == "gpu":
                 tlwe_bytes = desc.tlwe_words * WORD_BYTES
                 tlwe_data = self._read_phys(desc.tlwe_src_addr, tlwe_bytes)
-                glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_gpu_service(desc, tlwe_data)
                 if desc.mode == 2 and (desc.flags & FLAG_STEP4_ONLY) != 0:
-                    logging.info("step4_only flag set; run privks on CPU backend")
-                    step5_payload, step5_ns = self._run_privks_step4(desc, glwe_data)
+                    logging.info(
+                        "step4_only flag set; run GPU Step4 (glwe_words=%d) then CPU PrivKS (out_words=%d)",
+                        CB_STEP4_WORDS,
+                        desc.glwe_words,
+                    )
+                    step4_desc = replace(desc, glwe_words=CB_STEP4_WORDS)
+                    step4_payload, elapsed_ns, error_code, golden_mismatch = self._run_gpu_service(
+                        step4_desc, tlwe_data
+                    )
+                    step5_payload, step5_ns = self._run_privks_step4(desc, step4_payload)
                     glwe_data = step5_payload
                     elapsed_ns += step5_ns
+                else:
+                    glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_gpu_service(desc, tlwe_data)
                 if self.keep_outputs:
                     Path(f"/tmp/csd_tlwe_{desc.cmd_id}.bin").write_bytes(tlwe_data)
                     Path(f"/tmp/csd_glwe_{desc.cmd_id}.bin").write_bytes(glwe_data)
             else:
                 tmp_tlwe, tmp_glwe, elapsed_ns = self._run_cpu_reference(desc)
                 glwe_data = tmp_glwe.read_bytes()
-            self._write_phys(desc.glwe_dst_addr, glwe_data[: desc.glwe_words * WORD_BYTES])
+            self._write_phys(
+                desc.glwe_dst_addr,
+                _pad_payload(glwe_data, desc.glwe_words * WORD_BYTES),
+            )
             if self.slot_cmd_id.get(slot) != desc.cmd_id:
                 logging.warning("slot %d cmd_id=%d stale complete (current=%s), skip status update",
                                 slot, desc.cmd_id, self.slot_cmd_id.get(slot))
