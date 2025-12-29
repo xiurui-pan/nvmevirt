@@ -6,7 +6,7 @@ NS=${NS:-/dev/nvme3n1}
 OP=0xC0
 TLWE=${TLWE_WORDS:-513}
 GLWE=${GLWE_WORDS:-2049}
-MODE=${MODE:-1}   # 0=VP/CB,1=BE,2=CB
+MODE=${MODE:-1}   # 0=VP/CB,1=BE,2=CB,3=FunctionEval
 FLAGS=${FLAGS:-0}
 EXTRA=${EXTRA_CYCLES:-0}
 BACKEND=${BACKEND:-none}  # none|sw
@@ -51,7 +51,8 @@ echo "Sending vendor 0xC0 to $NS: tlwe=$TLWE glwe=$GLWE mode=$MODE flags=$FLAGS 
 
 # Build cdw10/cdw11/cdw12
 cdw10=$(( (GLWE & 0xFFFF) << 16 | (TLWE & 0xFFFF) ))
-cdw11=$(( (MODE & 0x3) | ((FLAGS & 0xFF) << 0) ))
+# cdw11[1:0] = mode, cdw11[7:2] = flags (bit7 keeps step5_only semantics).
+cdw11=$(( (FLAGS & 0xFC) | (MODE & 0x3) ))
 cdw12=$(( EXTRA & 0xFFFFFFFF ))
 
 if [ "$CSD_PRP_IN" = "1" ]; then

@@ -249,34 +249,36 @@ TLWE_WORDS=$TLWE_WORDS GLWE_WORDS=$GLWE_WORDS MODE=$MODE_VAL FLAGS=$FLAGS_VAL EX
   TLWE_FILE="$TLWE_FILE" CSD_PRP_IN="$CSD_PRP_IN" BACKEND=none \
   "$SCRIPT_DIR/csd_vendor_test.sh" "$DEV"
 
-if [ -n "$GOLDEN" ]; then
-  echo "[wait] Waiting for backend completion (up to ${BACKEND_WAIT_SEC}s) ..."
-  deadline=$((SECONDS + BACKEND_WAIT_SEC))
-  while [ $SECONDS -lt $deadline ]; do
-    if grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  if ! grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
-    echo "[err] backend did not report completion within ${BACKEND_WAIT_SEC}s" >&2
-    tail -n 200 "$BACKEND_LOG" || true
-    exit 1
+echo "[wait] Waiting for backend completion (up to ${BACKEND_WAIT_SEC}s) ..."
+deadline=$((SECONDS + BACKEND_WAIT_SEC))
+while [ $SECONDS -lt $deadline ]; do
+  if grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
+    break
   fi
+  sleep 1
+done
+if ! grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
+  echo "[err] backend did not report completion within ${BACKEND_WAIT_SEC}s" >&2
+  tail -n 200 "$BACKEND_LOG" || true
+  exit 1
+fi
 
-  echo "[6/6] Read GLWE from memmap bounce"
-  GLWE_ADDR_HEX="$(grep -oE "glwe_addr=0x[0-9a-fA-F]+" "$BACKEND_LOG" | tail -n 1 | cut -d= -f2 || true)"
-  if [ -n "$GLWE_ADDR_HEX" ]; then
-    sudo dd if=/dev/mem of="$OUT_GLWE" bs=1 skip=$((GLWE_ADDR_HEX)) count=$((GLWE_WORDS*8)) status=none
+echo "[6/6] Read GLWE from memmap bounce"
+mkdir -p "$(dirname "$OUT_GLWE")" >/dev/null 2>&1 || true
+GLWE_ADDR_HEX="$(grep -oE "glwe_addr=0x[0-9a-fA-F]+" "$BACKEND_LOG" | tail -n 1 | cut -d= -f2 || true)"
+if [ -n "$GLWE_ADDR_HEX" ]; then
+  sudo dd if=/dev/mem of="$OUT_GLWE" bs=1 skip=$((GLWE_ADDR_HEX)) count=$((GLWE_WORDS*8)) status=none
+else
+  sudo dd if=/dev/mem of="$OUT_GLWE" bs=1 skip=$((BOUNCE_BASE_HEX)) count=$((GLWE_WORDS*8)) status=none
+fi
+
+if [ -n "$GOLDEN" ]; then
+  if cmp -s "$OUT_GLWE" "$GOLDEN"; then
+    echo "[6/6] GLWE matches golden: $GOLDEN"
   else
-    sudo dd if=/dev/mem of="$OUT_GLWE" bs=1 skip=$((BOUNCE_BASE_HEX)) count=$((GLWE_WORDS*8)) status=none
+    echo "[6/6] GLWE mismatch vs $GOLDEN" >&2
+    exit 2
   fi
-	  if cmp -s "$OUT_GLWE" "$GOLDEN"; then
-	    echo "[6/6] GLWE matches golden: $GOLDEN"
-	  else
-	    echo "[6/6] GLWE mismatch vs $GOLDEN" >&2
-	    exit 2
-	  fi
 else
   echo "[6/6] Skip golden compare (GOLDEN not set)"
 fi

@@ -23,6 +23,7 @@
 #define CSD_MODE_VP               0u
 #define CSD_MODE_BE               1u
 #define CSD_MODE_CB               2u
+#define CSD_MODE_FUNC             3u
 
 #define CSD_PREKS_LEN_VP_DEFAULT  20500u
 #define CSD_PREKS_LEN_BE_DEFAULT  1025u
@@ -358,6 +359,7 @@ static bool csd_prepare_result(struct nvmev_dev *dev,
 	u16 tlwe_words_raw, glwe_words_raw;
 	bool step5_only;
 	u8 mode;
+	u8 flags;
 	u16 tlwe_words;
 	u16 glwe_words;
 	u64 prp2;
@@ -381,12 +383,13 @@ static bool csd_prepare_result(struct nvmev_dev *dev,
 	glwe_words_raw = (cdw10 >> 16) & 0xFFFFU;
 	mode = cdw11 & 0x3U;
 	step5_only = !!(cdw11 & BIT(7));
+	flags = (u8)(cdw11 & 0xFCU);
 	gpu_shared_addr = ((u64)cdw14 << 32) | cdw13;
 
 	if (step5_only)
 		mode = CSD_MODE_BE; /* step5_only implies short pre-KS, BE-like */
 
-	if (mode > CSD_MODE_CB)
+	if (mode > CSD_MODE_FUNC)
 		mode = CSD_MODE_VP;
 
 	{
@@ -437,16 +440,16 @@ static bool csd_prepare_result(struct nvmev_dev *dev,
 	*tlwe_words_p = tlwe_words;
 	*glwe_words_p = glwe_words;
 	*mode_p = mode;
-	*flags_p = (u8)cdw11;
+	*flags_p = flags;
 	*host_ctrl_wanted = dev->host_ctrl && wop_host_ctrl_ready(dev->host_ctrl);
 
 	NVMEV_DEBUG("CSD cmd op=0x%02x tlwe=%u glwe=%u flags=0x%02x gpu=0x%llx delay=%lluns hc=%d\n",
 			cmd->common.opcode, tlwe_words, glwe_words,
-			(u32)cdw11 & 0xFFU, gpu_shared_addr, total_ns,
+			(u32)flags & 0xFFU, gpu_shared_addr, total_ns,
 			*host_ctrl_wanted);
 
 	NVMEV_INFO("CSD: op=0x%02x mode=%u tlwe=%u glwe=%u flags=0x%02x extra=%u target=%lluns hc=%d%s\n",
-		   cmd->common.opcode, mode, tlwe_words, glwe_words, (u32)cdw11 & 0xFFU,
+		   cmd->common.opcode, mode, tlwe_words, glwe_words, (u32)flags & 0xFFU,
 		   cdw12, ret->nsecs_target - nsecs_start, *host_ctrl_wanted,
 		   *host_ctrl_wanted ? " (host_ctrl)" : "");
 
