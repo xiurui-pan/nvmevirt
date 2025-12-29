@@ -206,6 +206,12 @@ BACKEND_ARGS=(
 if [ "$ENGINE" = "cpu" ]; then
   BACKEND_ARGS+=(--cpu-runner "$CPU_RUNNER")
 elif [ "$ENGINE" = "gpu" ]; then
+  # Even when ENGINE=gpu, backend may still need cpu_reference_runner for:
+  # - step4_only split (GPU Step4 + CPU PrivKS)
+  # - debug compare / golden generation helpers
+  if [ -n "${CPU_RUNNER:-}" ]; then
+    BACKEND_ARGS+=(--cpu-runner "$CPU_RUNNER")
+  fi
   BACKEND_ARGS+=(--engine gpu --gpu-socket "$GPU_SOCKET" --gpu-timeout "$GPU_TIMEOUT")
 else
   echo "[3/6][err] ENGINE must be cpu|gpu (got: $ENGINE)" >&2
@@ -254,6 +260,11 @@ deadline=$((SECONDS + BACKEND_WAIT_SEC))
 while [ $SECONDS -lt $deadline ]; do
   if grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
     break
+  fi
+  if grep -qE "doorbell cmd_id=.* failed:" "$BACKEND_LOG" 2>/dev/null; then
+    echo "[err] backend reported failure (see tail below)" >&2
+    tail -n 200 "$BACKEND_LOG" || true
+    exit 1
   fi
   sleep 1
 done
