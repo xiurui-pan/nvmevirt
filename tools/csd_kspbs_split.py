@@ -34,6 +34,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from csd_file_utils import fd_size_bytes
 from csd_gpu_ipc import Descriptor, GpuServiceResult, run_gpu_service
 
 _MAGIC = b"WOPKEY\x00\x00"
@@ -171,11 +172,11 @@ class PreksLv10:
 
         fd = os.open(self.keyset_path, os.O_RDONLY)
         self._fd = fd
-        st = os.fstat(fd)
-        if offset_preks + preks_bytes > st.st_size:
+        keyset_size = fd_size_bytes(fd)
+        if offset_preks + preks_bytes > keyset_size:
             raise RuntimeError(
                 "preKS section exceeds keyset file size "
-                f"(need end={offset_preks + preks_bytes}, size={st.st_size})"
+                f"(need end={offset_preks + preks_bytes}, size={keyset_size})"
             )
 
         page = mmap.PAGESIZE

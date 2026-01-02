@@ -25,6 +25,8 @@ from typing import Optional
 
 import numpy as np
 
+from csd_file_utils import fd_size_bytes
+
 
 _MAGIC = b"WOPKEY\x00\x00"
 _HEADER_STRUCT = struct.Struct("<8s" + "I" * 13 + "Q" * 8 + "I" * 11)  # 168 bytes
@@ -147,11 +149,11 @@ class PrivksStep4:
 
         fd = os.open(self.keyset_path, os.O_RDONLY)
         self._fd = fd
-        st = os.fstat(fd)
-        if offset_privks + privks_bytes > st.st_size:
+        keyset_size = fd_size_bytes(fd)
+        if offset_privks + privks_bytes > keyset_size:
             raise RuntimeError(
                 "privKS section exceeds keyset file size "
-                f"(need end={offset_privks + privks_bytes}, size={st.st_size})"
+                f"(need end={offset_privks + privks_bytes}, size={keyset_size})"
             )
 
         page = mmap.PAGESIZE
@@ -254,4 +256,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
