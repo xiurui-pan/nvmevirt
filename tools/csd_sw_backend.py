@@ -957,6 +957,7 @@ class CsdBackend:
 
             # If FTL emu delay injection is enabled, reflect the injected sleep in the reported
             # latency so nvmevirt status/metrics stay consistent with wall time.
+            ftl_delay_ns = 0
             reported_latency_ns = int(elapsed_ns)
             if self._ftl_emu is not None:
                 try:
@@ -990,7 +991,7 @@ class CsdBackend:
                     ftl_glwe_pages = int(ftl_glwe.pages)
                 logging.info(
                     "[FTL_EMU][SUMMARY] cmd=%d tlwe_pages=%d glwe_pages=%d hits=%d misses=%d ch_mask=0x%04x "
-                    "tlwe_ns=%d glwe_ns=%d",
+                    "tlwe_ns=%d glwe_ns=%d sleep_ns=%d",
                     int(desc.cmd_id),
                     int(ftl_tlwe_pages),
                     int(ftl_glwe_pages),
@@ -999,6 +1000,7 @@ class CsdBackend:
                     int(ftl_ch_mask & 0xFFFF),
                     int(ftl_tlwe_ns),
                     int(ftl_glwe_ns),
+                    int(ftl_delay_ns),
                 )
 
             reserved0 = int(ftl_tlwe_pages) & 0xFFFF
