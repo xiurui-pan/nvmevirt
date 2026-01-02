@@ -178,9 +178,16 @@ if [ -n "$GOLDEN" ] && [ "$KEYSET" -nt "$GOLDEN" ]; then
   echo "[warn] keyset is newer than golden; regenerate golden with cpu_reference_runner (same threads) to avoid mismatch" >&2
 fi
 
+# Capture dmesg baseline as early as possible.
+# Prefer `dmesg -T --since` to avoid the expensive full-buffer `wc -l` scan.
 if sudo dmesg -T >/dev/null 2>&1; then
-  DMESG_BASELINE_LINES="$(sudo dmesg -T | wc -l | tr -d ' ' || true)"
   DMESG_BASELINE_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
+  if sudo dmesg -T --since "$DMESG_BASELINE_TIME" >/dev/null 2>&1; then
+    # Sentinel "0": baseline lines are intentionally not computed.
+    DMESG_BASELINE_LINES="0"
+  else
+    DMESG_BASELINE_LINES="$(sudo dmesg -T | wc -l | tr -d ' ' || true)"
+  fi
 fi
 
 step "1/6" "Reload nvmev.ko"
@@ -365,19 +372,27 @@ if [ -n "${DMESG_BASELINE_LINES:-}" ]; then
   else
     DMESG_NEW_FILE="$(mktemp /tmp/csd_dmesg_new.XXXXXX)"
   fi
-  DMESG_START_LINE=$((DMESG_BASELINE_LINES + 1))
-  DMESG_DELTA_METHOD="lines"
+  DMESG_DELTA_METHOD=""
+  DMESG_DELTA_EMPTY=0
   if [ -n "${DMESG_BASELINE_TIME:-}" ] && sudo dmesg -T --since "$DMESG_BASELINE_TIME" >/dev/null 2>&1; then
     sudo dmesg -T --since "$DMESG_BASELINE_TIME" > "$DMESG_NEW_FILE" || true
     DMESG_DELTA_METHOD="since"
-  else
+  elif [ -n "${DMESG_BASELINE_LINES:-}" ] && [ "$DMESG_BASELINE_LINES" != "0" ]; then
+    DMESG_START_LINE=$((DMESG_BASELINE_LINES + 1))
     sudo dmesg -T | tail -n +"$DMESG_START_LINE" > "$DMESG_NEW_FILE" || true
+    DMESG_DELTA_METHOD="lines"
+  else
+    # Baseline not captured (or intentionally skipped) and --since is unavailable.
+    # Fall back to tail, but mark it as "untrusted delta" to avoid false failures.
+    DMESG_DELTA_EMPTY=1
+    sudo dmesg -T | tail -n 400 > "$DMESG_NEW_FILE" || true
+    DMESG_DELTA_METHOD="tail"
   fi
-  DMESG_DELTA_EMPTY=0
   if [ ! -s "$DMESG_NEW_FILE" ]; then
     DMESG_DELTA_EMPTY=1
     echo "[check][warn] dmesg delta capture empty (method=$DMESG_DELTA_METHOD baseline_lines=$DMESG_BASELINE_LINES); fallback to tail" >&2
     sudo dmesg -T | tail -n 400 > "$DMESG_NEW_FILE" || true
+    DMESG_DELTA_METHOD="tail"
   fi
 
   if command -v rg >/dev/null 2>&1; then
