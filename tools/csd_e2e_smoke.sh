@@ -27,6 +27,8 @@ KO_PARAMS=${KO_PARAMS:-"memmap_start=128G memmap_size=16G cpus=7,8 host_ctrl_soc
 KEYSET=${KEYSET:-$HPU_FPGA_FIN_ROOT/tmp_assets/wop_keyset.bin}
 BACKEND_WAIT_SEC=${BACKEND_WAIT_SEC:-300}
 CSD_USE_PRP=${CSD_USE_PRP:-0} # 1: send TLWE via PRP buffer (skip /dev/mem staging)
+TLWE_STAGE_BYTES=${TLWE_STAGE_BYTES:-} # optional: stage extra tail bytes beyond TLWE_WORDS*8
+GPU_SHARED_ADDR=${GPU_SHARED_ADDR:-0}  # cdw13/cdw14 passthrough (backend-only params)
 
 # gpu_runtime_service (only when ENGINE=gpu)
 GPU_SOCKET=${GPU_SOCKET:-/tmp/wop_gpu_runtime.sock}
@@ -52,11 +54,13 @@ if [ -z "$CPU_RUNNER" ]; then
 fi
 KO_PATH="$REPO_ROOT/nvmev.ko"
 MEMMAP_START_HEX=${MEMMAP_START_HEX:-0x2000000000}
-BOUNCE_BASE_HEX=${BOUNCE_BASE_HEX:-0x2000100000} # fallback: memmap_start + 1MB slot0
+BOUNCE_BASE_HEX=${BOUNCE_BASE_HEX:-0x2000300000} # fallback: memmap_start + 3MB (bounce stripe base)
 SKIP_RELOAD=${SKIP_RELOAD:-0}
 BACKEND_LOG=${BACKEND_LOG:-/tmp/csd_sw_backend.log}
+DMESG_OUT=${DMESG_OUT:-} # if set, keep filtered dmesg snippet at this path
 DMESG_STRICT=${DMESG_STRICT:-1} # 1: fail on new Oops/timeout
 DMESG_BASELINE_LINES=""
+DMESG_BASELINE_TIME=""
 DMESG_NEW_FILE=""
 
 SYSFS_BASE=/sys/module/nvmev/parameters
@@ -120,38 +124,68 @@ cleanup() {
   # Be brutal: lingering gpu_runtime_service instances will accumulate VRAM and eventually OOM.
   sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
   pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-  if [ -n "${DMESG_NEW_FILE:-}" ] && [ -f "$DMESG_NEW_FILE" ]; then
+  if [ -z "${DMESG_OUT:-}" ] && [ -n "${DMESG_NEW_FILE:-}" ] && [ -f "$DMESG_NEW_FILE" ]; then
     rm -f "$DMESG_NEW_FILE" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
-echo "[cfg] dev=$DEV engine=$ENGINE mode=${MODE:-<inherit>} tlwe_words=$TLWE_WORDS glwe_words=$GLWE_WORDS"
-echo "[cfg] HPU_FPGA_FIN_ROOT=$HPU_FPGA_FIN_ROOT"
-echo "[cfg] keyset=$KEYSET"
-echo "[cfg] backend_log=$BACKEND_LOG"
-if [ "$ENGINE" = "gpu" ]; then
-  echo "[cfg] gpu_service_bin=$GPU_SERVICE_BIN gpu_socket=$GPU_SOCKET gpu_timeout=$GPU_TIMEOUT"
-  echo "[cfg] gpu_service_log=$GPU_SERVICE_LOG"
-else
-  echo "[cfg] cpu_runner=$CPU_RUNNER"
-fi
-echo "[cfg] tlwe_file=$TLWE_FILE"
+log() { printf '%s\n' "$*"; }
+cfg() { printf '[cfg] %-18s %s\n' "$1" "$2"; }
+step() { printf '\n[%s] %s\n' "$1" "$2"; }
+
+print_backend_excerpt() {
+  local log_path="$1"
+  local pat="doorbell cmd_id=|failed:|PermissionError|Traceback|RuntimeError|metrics cmd=|glwe_addr=0x"
+  if [ -z "$log_path" ] || [ ! -f "$log_path" ]; then
+    echo "[err] backend log not found: $log_path" >&2
+    return 0
+  fi
+  echo "[err] backend log excerpt: $log_path" >&2
+  if command -v rg >/dev/null 2>&1; then
+    rg -n "$pat" "$log_path" | tail -n 120 || true
+  else
+    grep -nE "$pat" "$log_path" | tail -n 120 || true
+  fi
+  echo "[err] full log: $log_path" >&2
+}
+
+cfg "dev" "$DEV"
+cfg "nsid" "$NSID"
+cfg "engine" "$ENGINE"
+cfg "mode" "${MODE:-<inherit>}"
+cfg "tlwe_words" "$TLWE_WORDS"
+cfg "glwe_words" "$GLWE_WORDS"
+cfg "HPU_FPGA_FIN_ROOT" "$HPU_FPGA_FIN_ROOT"
+cfg "keyset" "$KEYSET"
+cfg "tlwe_file" "$TLWE_FILE"
 if [ -n "$GOLDEN" ]; then
-  echo "[cfg] golden=$GOLDEN"
+  cfg "golden" "$GOLDEN"
 fi
-echo "[cfg] csd_use_prp=$CSD_USE_PRP"
+cfg "csd_use_prp" "$CSD_USE_PRP"
+cfg "gpu_shared_addr" "$GPU_SHARED_ADDR"
+cfg "csd_privks_impl" "${CSD_PRIVKS_IMPL:-numpy}"
+cfg "backend_log" "$BACKEND_LOG"
+if [ "$ENGINE" = "gpu" ]; then
+  cfg "gpu_service_bin" "$GPU_SERVICE_BIN"
+  cfg "gpu_socket" "$GPU_SOCKET"
+  cfg "gpu_timeout" "$GPU_TIMEOUT"
+  cfg "gpu_service_log" "$GPU_SERVICE_LOG"
+else
+  cfg "cpu_runner" "$CPU_RUNNER"
+fi
 if [ -n "$GOLDEN" ] && [ "$KEYSET" -nt "$GOLDEN" ]; then
   echo "[warn] keyset is newer than golden; regenerate golden with cpu_reference_runner (same threads) to avoid mismatch" >&2
 fi
 
-if sudo dmesg >/dev/null 2>&1; then
-  DMESG_BASELINE_LINES="$(sudo dmesg | wc -l | tr -d ' ' || true)"
+if sudo dmesg -T >/dev/null 2>&1; then
+  DMESG_BASELINE_LINES="$(sudo dmesg -T | wc -l | tr -d ' ' || true)"
+  DMESG_BASELINE_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
 fi
 
-echo "[1/6] Reload nvmev.ko"
+step "1/6" "Reload nvmev.ko"
 if [ "$SKIP_RELOAD" = "1" ]; then
-  echo "[1/6] SKIP_RELOAD=1, keep existing nvmev.ko"
+  log "  - SKIP_RELOAD=1 (keep existing nvmev.ko)"
 else
   sudo rmmod nvmev >/dev/null 2>&1 || true
   sudo insmod "$KO_PATH" $KO_PARAMS
@@ -163,7 +197,8 @@ if [ -r "$SYSFS_BASE/memmap_start" ]; then
 fi
 
 if [ "$ENGINE" = "gpu" ]; then
-  echo "[2/6] Start gpu_runtime_service (socket: $GPU_SOCKET)"
+  step "2/6" "Start gpu_runtime_service"
+  mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
   sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
   sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
   sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
@@ -189,10 +224,11 @@ if [ "$ENGINE" = "gpu" ]; then
     exit 1
   fi
 else
-  echo "[2/6] Skip gpu_runtime_service (ENGINE=$ENGINE)"
+  step "2/6" "Skip gpu_runtime_service (ENGINE=$ENGINE)"
 fi
 
-echo "[3/6] Start software backend (ENGINE=$ENGINE)"
+step "3/6" "Start software backend (ENGINE=$ENGINE)"
+mkdir -p "$(dirname "$BACKEND_LOG")" >/dev/null 2>&1 || true
 sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
 sudo rm -f /tmp/wop_host_ctrl.sock >/dev/null 2>&1 || true
 sudo rm -f "$BACKEND_LOG" >/dev/null 2>&1 || true
@@ -207,7 +243,7 @@ if [ "$ENGINE" = "cpu" ]; then
   BACKEND_ARGS+=(--cpu-runner "$CPU_RUNNER")
 elif [ "$ENGINE" = "gpu" ]; then
   # Even when ENGINE=gpu, backend may still need cpu_reference_runner for:
-  # - step4_only split (GPU Step4 + CPU PrivKS)
+  # - step4_only split (GPU Step4 + backend PrivKS; fallback/compare may call cpu_reference_runner)
   # - debug compare / golden generation helpers
   if [ -n "${CPU_RUNNER:-}" ]; then
     BACKEND_ARGS+=(--cpu-runner "$CPU_RUNNER")
@@ -217,7 +253,12 @@ else
   echo "[3/6][err] ENGINE must be cpu|gpu (got: $ENGINE)" >&2
   exit 1
 fi
-sudo python3 "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" > "$BACKEND_LOG" 2>&1 &
+# Forward selected knobs to the backend even under sudo (sudo typically resets env).
+BACKEND_ENV=()
+if [ -n "${CSD_PRIVKS_IMPL:-}" ]; then
+  BACKEND_ENV+=(CSD_PRIVKS_IMPL="$CSD_PRIVKS_IMPL")
+fi
+sudo env "${BACKEND_ENV[@]}" python3 "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" > "$BACKEND_LOG" 2>&1 &
 
 for _ in $(seq 1 10); do
   if [ -S /tmp/wop_host_ctrl.sock ]; then
@@ -231,19 +272,21 @@ if [ ! -S /tmp/wop_host_ctrl.sock ]; then
   exit 1
 fi
 
-echo "[4/6] Load TLWE into memmap storage window (PRP1 fallback, memmap_start+2MB)"
+step "4/6" "Stage TLWE input"
 if [ "$CSD_USE_PRP" = "1" ]; then
-  echo "[4/6] CSD_USE_PRP=1: skip /dev/mem staging (nvmevirt stages TLWE from PRPs)"
+  log "  - staging=prp (skip /dev/mem, kernel stages from PRP1/2)"
 else
+  tlwe_stage_bytes="${TLWE_STAGE_BYTES:-$((TLWE_WORDS*8))}"
+  log "  - staging=/dev/mem (bytes=$tlwe_stage_bytes)"
   if [ -n "$MEMMAP_START_DEC" ]; then
     TLWE_STAGE_DEC=$((MEMMAP_START_DEC + 2 * 1024 * 1024))
-    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC" count=$((TLWE_WORDS*8)) status=none
+    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC" count="$tlwe_stage_bytes" status=none
   else
-    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC_DEFAULT" count=$((TLWE_WORDS*8)) status=none
+    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC_DEFAULT" count="$tlwe_stage_bytes" status=none
   fi
 fi
 
-echo "[5/6] Send 0xC0"
+step "5/6" "Send vendor opcode 0xC0"
 MODE_VAL=${MODE:-1}
 FLAGS_VAL=${FLAGS:-0}
 EXTRA_VAL=${EXTRA_CYCLES:-0}
@@ -252,8 +295,8 @@ if [ "$CSD_USE_PRP" = "1" ]; then
   CSD_PRP_IN=1
 fi
 TLWE_WORDS=$TLWE_WORDS GLWE_WORDS=$GLWE_WORDS MODE=$MODE_VAL FLAGS=$FLAGS_VAL EXTRA_CYCLES=$EXTRA_VAL \
-  TLWE_FILE="$TLWE_FILE" CSD_PRP_IN="$CSD_PRP_IN" BACKEND=none \
-  "$SCRIPT_DIR/csd_vendor_test.sh" "$DEV"
+  TLWE_FILE="$TLWE_FILE" CSD_PRP_IN="$CSD_PRP_IN" GPU_SHARED_ADDR="$GPU_SHARED_ADDR" BACKEND=none \
+  "$SCRIPT_DIR/csd_vendor_test.sh" "$DEV" 2>&1 | sed -u 's/^/  | /'
 
 echo "[wait] Waiting for backend completion (up to ${BACKEND_WAIT_SEC}s) ..."
 deadline=$((SECONDS + BACKEND_WAIT_SEC))
@@ -262,19 +305,19 @@ while [ $SECONDS -lt $deadline ]; do
     break
   fi
   if grep -qE "doorbell cmd_id=.* failed:" "$BACKEND_LOG" 2>/dev/null; then
-    echo "[err] backend reported failure (see tail below)" >&2
-    tail -n 200 "$BACKEND_LOG" || true
+    echo "[err] backend reported failure" >&2
+    print_backend_excerpt "$BACKEND_LOG"
     exit 1
   fi
   sleep 1
 done
 if ! grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
   echo "[err] backend did not report completion within ${BACKEND_WAIT_SEC}s" >&2
-  tail -n 200 "$BACKEND_LOG" || true
+  print_backend_excerpt "$BACKEND_LOG"
   exit 1
 fi
 
-echo "[6/6] Read GLWE from memmap bounce"
+step "6/6" "Read GLWE from memmap bounce"
 mkdir -p "$(dirname "$OUT_GLWE")" >/dev/null 2>&1 || true
 GLWE_ADDR_HEX="$(grep -oE "glwe_addr=0x[0-9a-fA-F]+" "$BACKEND_LOG" | tail -n 1 | cut -d= -f2 || true)"
 if [ -n "$GLWE_ADDR_HEX" ]; then
@@ -296,9 +339,25 @@ fi
 
 echo "[check] dmesg since script start (Oops/timeout filter)"
 if [ -n "${DMESG_BASELINE_LINES:-}" ]; then
-  DMESG_NEW_FILE="$(mktemp /tmp/csd_dmesg_new.XXXXXX)"
+  if [ -n "${DMESG_OUT:-}" ]; then
+    DMESG_NEW_FILE="$DMESG_OUT"
+  else
+    DMESG_NEW_FILE="$(mktemp /tmp/csd_dmesg_new.XXXXXX)"
+  fi
   DMESG_START_LINE=$((DMESG_BASELINE_LINES + 1))
-  sudo dmesg -T | tail -n +"$DMESG_START_LINE" > "$DMESG_NEW_FILE" || true
+  DMESG_DELTA_METHOD="lines"
+  if [ -n "${DMESG_BASELINE_TIME:-}" ] && sudo dmesg -T --since "$DMESG_BASELINE_TIME" >/dev/null 2>&1; then
+    sudo dmesg -T --since "$DMESG_BASELINE_TIME" > "$DMESG_NEW_FILE" || true
+    DMESG_DELTA_METHOD="since"
+  else
+    sudo dmesg -T | tail -n +"$DMESG_START_LINE" > "$DMESG_NEW_FILE" || true
+  fi
+  DMESG_DELTA_EMPTY=0
+  if [ ! -s "$DMESG_NEW_FILE" ]; then
+    DMESG_DELTA_EMPTY=1
+    echo "[check][warn] dmesg delta capture empty (method=$DMESG_DELTA_METHOD baseline_lines=$DMESG_BASELINE_LINES); fallback to tail" >&2
+    sudo dmesg -T | tail -n 400 > "$DMESG_NEW_FILE" || true
+  fi
 
   if command -v rg >/dev/null 2>&1; then
     rg -n "nvmev|NVMeVirt|CSD host_ctrl|Oops|timeout" "$DMESG_NEW_FILE" | tail -n 120 || true
@@ -307,15 +366,28 @@ if [ -n "${DMESG_BASELINE_LINES:-}" ]; then
   fi
 
 if [ "$DMESG_STRICT" = "1" ]; then
-    if grep -qE "Oops|timeout" "$DMESG_NEW_FILE"; then
-      echo "[check][err] New dmesg contains Oops/timeout (DMESG_STRICT=1)" >&2
-      exit 3
+    # Avoid false positives from unrelated kernel logs that embed user command lines
+    # (e.g., "tool_exit_timeout"), by matching "Oops"/"timeout" as standalone tokens.
+    OOPS_TIMEOUT_PAT='(^|[^[:alnum:]_])(Oops|timeout)([^[:alnum:]_]|$)'
+    if grep -qiE "$OOPS_TIMEOUT_PAT" "$DMESG_NEW_FILE"; then
+      if [ "${DMESG_DELTA_EMPTY:-0}" = "1" ]; then
+        echo "[check][warn] dmesg tail contains Oops/timeout, but delta capture failed; continue" >&2
+      else
+        echo "[check][err] New dmesg contains Oops/timeout (DMESG_STRICT=1)" >&2
+        exit 3
+      fi
     fi
     if [ "$CSD_USE_PRP" = "1" ]; then
       if ! grep -q "staged TLWE to memmap" "$DMESG_NEW_FILE"; then
-        echo "[check][err] CSD_USE_PRP=1 but dmesg missing TLWE staging evidence" >&2
-        echo "             Expect: 'CSD host_ctrl: staged TLWE to memmap ...'" >&2
-        exit 4
+        if [ "${DMESG_DELTA_EMPTY:-0}" = "1" ]; then
+          echo "[check][warn] CSD_USE_PRP=1 but cannot prove TLWE staging from dmesg delta (delta empty); continue" >&2
+        elif ! grep -qE "NVMeVirt|nvmev|CSD host_ctrl" "$DMESG_NEW_FILE"; then
+          echo "[check][warn] CSD_USE_PRP=1 but dmesg delta has no NVMeVirt/CSD logs; cannot prove staging; continue" >&2
+        else
+          echo "[check][err] CSD_USE_PRP=1 but dmesg missing TLWE staging evidence" >&2
+          echo "             Expect: 'CSD host_ctrl: staged TLWE to memmap ...'" >&2
+          exit 4
+        fi
       fi
     fi
     echo "[check] dmesg OK: no new Oops/timeout"

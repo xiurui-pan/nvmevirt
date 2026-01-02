@@ -34,6 +34,27 @@ from pathlib import Path
 import threading
 from typing import Dict, List, Optional, Tuple
 
+# Centralized gpu_runtime_service UNIX-socket IPC helper.
+from csd_gpu_ipc import Descriptor as GpuIpcDescriptor
+from csd_gpu_ipc import GpuServiceResult as GpuIpcResult
+from csd_gpu_ipc import run_gpu_service as run_gpu_service_ipc
+
+# Optional Step5 (PrivKS) software implementation (M6).
+_HAVE_PRIVKS_STEP4 = False
+try:
+    from csd_privks_step4 import PrivksStep4  # type: ignore
+    _HAVE_PRIVKS_STEP4 = True
+except Exception:
+    PrivksStep4 = None  # type: ignore[assignment]
+
+# Optional PBS primitive split (M8: KSPBS micro-flow split).
+_HAVE_KSPBS_SPLIT = False
+try:
+    from csd_kspbs_split_engine import KspbsSplitEngine  # type: ignore
+    _HAVE_KSPBS_SPLIT = True
+except Exception:
+    KspbsSplitEngine = None  # type: ignore[assignment]
+
 # Mirror RTL/TB addresses
 TB_DESC_BASE_ADDR = 0x0020
 TB_STATUS_BASE_ADDR = 0x0040
@@ -50,8 +71,18 @@ WOP_STATUS_COMPLETE = 0x0000_0002
 WOP_STATUS_ERROR = 0x8000_0000
 
 WORD_BYTES = 8  # torus64
+PREMOD_WORD_BYTES = 4  # int32 (preModSwitch output)
 FLAG_STEP5_ONLY = 0x80
 FLAG_STEP4_ONLY = 0x40
+FLAG_PREMOD_INPUT = 0x20
+# FunctionEval(mode=3): request backend-orchestrated staged softmax via gpu_runtime_service.
+# This is a trigger flag carried by nvmevirt descriptor; backend will not forward it to GPU.
+FLAG_FUNC_STAGED = 0x10
+# Backward-compatible alias (older name kept for log/search stability).
+FLAG_FUNC_SPLIT = FLAG_FUNC_STAGED
+# FunctionEval(mode=3): request backend-orchestrated KSPBS micro-flow split (M8).
+# This is a trigger flag carried by nvmevirt descriptor; backend will not forward it to GPU.
+FLAG_FUNC_KSPBS_SPLIT = 0x08
 # CircuitBootstrap Step4 output is LWE(lvl2): (n_lvl2 + 1) torus64 words.
 CB_STEP4_WORDS = 2049
 
@@ -60,12 +91,6 @@ def _pad_payload(payload: bytes, target_bytes: int) -> bytes:
     if len(payload) >= target_bytes:
         return payload[:target_bytes]
     return payload + (b"\x00" * (target_bytes - len(payload)))
-
-# gpu_runtime_service IPC (see sw/gpu_runtime_service/include/gpu_runtime/ipc.hpp)
-GPU_CMD_SUBMIT_DESCRIPTOR = 0x5750_4F30  # 'WPO0'
-SUBMIT_REQUEST_FMT = "<IIHBBIIIQQQIIII"  # 64 bytes, matches alignas(8) SubmitRequest
-SUBMIT_RESPONSE_FMT = "<IIQIIQQII"       # 48 bytes, matches alignas(8) SubmitResponse
-
 
 def _qwords_to_bytes(qwords: List[int]) -> bytes:
     return b"".join(struct.pack("<Q", q & 0xFFFF_FFFF_FFFF_FFFF) for q in qwords)
@@ -86,6 +111,9 @@ class Descriptor:
     gpu_shared_addr: int
     tlwe_words: int
     glwe_words: int
+
+
+GpuServiceResult = GpuIpcResult
 
 
 class CsdBackend:
@@ -111,6 +139,8 @@ class CsdBackend:
         self._listen_sock: Optional[socket.socket] = None
         self._client_sock: Optional[socket.socket] = None
         self._prewarmed = False
+        self._privks_step4: Optional[PrivksStep4] = None
+        self._kspbs_split: Optional[object] = None
 
     def _tb_write_qwords(self, addr: int, qwords: List[int]) -> None:
         buf = _qwords_to_bytes(qwords).ljust(32, b"\x00")
@@ -247,6 +277,19 @@ class CsdBackend:
         return tmp_tlwe, tmp_glwe, elapsed
 
     def _run_privks_step4(self, desc: Descriptor, step4_payload: bytes) -> Tuple[bytes, float]:
+        impl = os.environ.get("CSD_PRIVKS_IMPL", "numpy").strip().lower()
+        if impl != "cpu_runner" and _HAVE_PRIVKS_STEP4:
+            try:
+                if self._privks_step4 is None:
+                    logging.info("PrivKS impl=numpy (mmap keyset): %s", self.keyset)
+                    self._privks_step4 = PrivksStep4(self.keyset)
+                start = time.time()
+                out_bytes = self._privks_step4.run_bytes(step4_payload, u=0, glwe_words=desc.glwe_words)
+                elapsed = (time.time() - start) * 1e9  # ns
+                return out_bytes, elapsed
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("PrivKS numpy impl failed, fallback to cpu_reference_runner: %s", exc)
+
         tmp_in = Path(f"/tmp/csd_step4_{desc.cmd_id}.bin")
         tmp_out = Path(f"/tmp/csd_step5_{desc.cmd_id}.bin")
         tmp_in.write_bytes(step4_payload)
@@ -284,94 +327,254 @@ class CsdBackend:
 
         return glwe_payload, elapsed
 
-    def _gpu_send_all(self, sock: socket.socket, data: bytes) -> None:
-        view = memoryview(data)
-        sent = 0
-        while sent < len(view):
-            chunk = sock.send(view[sent:])
-            if chunk <= 0:
-                raise RuntimeError("gpu_runtime_service send failed")
-            sent += chunk
+    def _run_kspbs_split(self, desc: Descriptor, lwe_lvl1_payload: bytes) -> Tuple[bytes, int, int, Dict[str, int]]:
+        if not _HAVE_KSPBS_SPLIT:
+            raise RuntimeError("KSPBS split requested but KspbsSplitEngine import failed (missing numpy?)")
 
-    def _gpu_recv_exact(self, sock: socket.socket, size: int) -> bytes:
-        buf = bytearray(size)
-        view = memoryview(buf)
-        recvd = 0
-        while recvd < size:
-            chunk = sock.recv(size - recvd)
-            if not chunk:
-                raise RuntimeError("gpu_runtime_service recv failed")
-            view[recvd:recvd + len(chunk)] = chunk
-            recvd += len(chunk)
-        return bytes(buf)
+        # Params are packed in gpu_shared_addr (cdw13/cdw14), backend-only:
+        # - [7:0]   lut_id
+        # - [23:8]  torus_size (0 => default 32)
+        # - [24]    per_sample_lut (1 => read lut_id[] tail bytes appended after TLWE words)
+        param = int(desc.gpu_shared_addr)
+        lut_id = int(param & 0xFF) if param != 0 else 1
+        torus_size = int((param >> 8) & 0xFFFF) if param != 0 else 32
+        if torus_size == 0:
+            torus_size = 32
+        per_sample_lut = bool((param >> 24) & 0x1)
 
-    def _run_gpu_service(self, desc: Descriptor, tlwe_data: bytes) -> Tuple[bytes, int, int, int]:
-        tlwe_bytes = desc.tlwe_words * WORD_BYTES
-        glwe_bytes = desc.glwe_words * WORD_BYTES
-        if len(tlwe_data) < tlwe_bytes:
-            raise RuntimeError(f"TLWE payload too short: got={len(tlwe_data)} need={tlwe_bytes}")
+        # Cache split engine across requests (it mmaps keyset sections).
+        if self._kspbs_split is None:
+            self._kspbs_split = KspbsSplitEngine(
+                keyset=self.keyset,
+                gpu_socket=str(self.gpu_socket),
+                gpu_timeout_s=float(self.gpu_timeout),
+                word_bytes=int(WORD_BYTES),
+                is_gpbs=True,
+            )
+        engine = self._kspbs_split
 
-        req = struct.pack(
-            SUBMIT_REQUEST_FMT,
-            GPU_CMD_SUBMIT_DESCRIPTOR,
-            0,  # padding for 8B alignment
-            desc.cmd_id & 0xFFFF,
-            desc.mode & 0xFF,
-            desc.flags & 0xFF,
-            int(desc.tlwe_words) & 0xFFFF_FFFF,
-            int(desc.glwe_words) & 0xFFFF_FFFF,
-            0,
-            int(desc.tlwe_src_addr) & 0xFFFF_FFFF_FFFF_FFFF,
-            int(desc.glwe_dst_addr) & 0xFFFF_FFFF_FFFF_FFFF,
-            int(desc.gpu_shared_addr) & 0xFFFF_FFFF_FFFF_FFFF,
-            int(tlwe_bytes) & 0xFFFF_FFFF,
-            int(glwe_bytes) & 0xFFFF_FFFF,
-            0,
-            0,
+        words_per_sample = int(engine.n_lvl1) + 1
+        if int(desc.tlwe_words) == 0 or int(desc.tlwe_words) % words_per_sample != 0:
+            raise RuntimeError(
+                f"KSPBS split requires tlwe_words = batch*{words_per_sample} (got {desc.tlwe_words})"
+            )
+        batch = int(desc.tlwe_words) // words_per_sample
+        if int(desc.glwe_words) < int(desc.tlwe_words):
+            raise RuntimeError(
+                f"KSPBS split requires glwe_words >= tlwe_words (got {desc.glwe_words} < {desc.tlwe_words})"
+            )
+
+        validate = os.environ.get("CSD_KSPBS_SPLIT_VALIDATE", "1").strip() not in ("0", "false", "False")
+        if per_sample_lut:
+            base_bytes = int(desc.tlwe_words) * WORD_BYTES
+            lut_tail = self._read_phys(int(desc.tlwe_src_addr) + int(base_bytes), int(batch))
+            out_bytes, metrics, mismatch = engine.run_split_batch_per_sample_lut_grouped(
+                cmd_id=int(desc.cmd_id),
+                lwe_lvl1_payload=lwe_lvl1_payload,
+                lut_ids=lut_tail,
+                torus_size=int(torus_size),
+                validate_full=bool(validate),
+            )
+        else:
+            out_bytes, metrics, mismatch = engine.run_split_batch_single_lut(
+                cmd_id=int(desc.cmd_id),
+                lwe_lvl1_payload=lwe_lvl1_payload,
+                lut_id=int(lut_id),
+                torus_size=int(torus_size),
+                validate_full=bool(validate),
+            )
+
+        error_code = 0
+        if mismatch is not None:
+            idx, got, ref = mismatch
+            error_code = 0x4B53_0000 | (int(idx) & 0xFFFF)  # 'KS' + word index (low16)
+            logging.error(
+                "[KSPBS_SPLIT][FAIL] mismatch at word[%d]: split=0x%016x golden=0x%016x (err=0x%08x)",
+                int(idx),
+                int(got),
+                int(ref),
+                int(error_code),
+            )
+        else:
+            logging.info("[KSPBS_SPLIT][PASS] KSPBS split matches GPU monolithic")
+
+        logging.info(
+            "metrics cmd=%d mode=%d flags=0x%02x tlwe_words=%d glwe_words=%d "
+            "ks_ns=%d gpu_bootstrap_ns=%d extract_ns=%d split_total_ns=%d gpu_full_ns=%d "
+            "lut_id=%d torus_size=%d per_sample=%d batch=%d groups=%d",
+            desc.cmd_id,
+            desc.mode,
+            desc.flags,
+            int(desc.tlwe_words),
+            int(desc.glwe_words),
+            int(metrics["ks_ns"]),
+            int(metrics["gpu_bootstrap_ns"]),
+            int(metrics["extract_ns"]),
+            int(metrics["split_total_ns"]),
+            int(metrics["gpu_full_ns"]),
+            int(lut_id),
+            int(torus_size),
+            int(per_sample_lut),
+            int(metrics.get("batch", batch)),
+            int(metrics.get("groups", 0)),
         )
 
-        start_ns = int(time.time() * 1e9)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(float(self.gpu_timeout))
-            sock.connect(self.gpu_socket)
-            self._gpu_send_all(sock, req)
-            self._gpu_send_all(sock, tlwe_data[:tlwe_bytes])
-            if glwe_bytes > 0:
-                self._gpu_send_all(sock, b"\x00" * glwe_bytes)
+        total_ns = int(metrics["split_total_ns"])
+        return out_bytes, total_ns, error_code, metrics
 
-            resp_raw = self._gpu_recv_exact(sock, struct.calcsize(SUBMIT_RESPONSE_FMT))
-            status_code, error_code, latency_ns, resp_glwe_bytes, golden_mismatch, woks_ns, ks_ns, seq_no, outstanding = struct.unpack(
-                SUBMIT_RESPONSE_FMT, resp_raw
+    def _run_function_eval_softmax_staged(self, desc: Descriptor, fp64_payload: bytes) -> Tuple[bytes, int]:
+        """
+        FunctionEval(mode=3) staged execution (M7): backend drives stages, gpu_runtime_service holds session state.
+
+        Contract:
+        - desc.tlwe_words = N, fp64_payload contains N fp64 (8B little-endian)
+        - desc.glwe_words = N, output is N fp64 bytes
+        - desc.flags carries FLAG_FUNC_STAGED trigger; this method will not forward it to the GPU.
+        """
+        if desc.tlwe_words <= 0:
+            raise RuntimeError("FunctionEval split requires tlwe_words > 0")
+        if len(fp64_payload) < desc.tlwe_words * WORD_BYTES:
+            raise RuntimeError("FunctionEval split fp64 payload too short")
+
+        def fe_flags(op: int) -> int:
+            # gpu_runtime_service decodes func_op = flags >> 2 (6-bit). Keep bits[1:0]=0.
+            return (int(op) & 0x3F) << 2
+
+        # Keep session_id stable across stages; pack into descriptor.status_addr (gpu_shared_addr).
+        session_id = int(time.time_ns()) & 0xFFFF_FFFF_FFFF_FFFF
+        base = replace(desc, mode=3, gpu_shared_addr=session_id)
+        start = time.time()
+
+        # Stage op ids must match TfheGpuExecutor::process_function_eval() staged RPC.
+        op_init = 1
+        op_max = 2
+        op_shift = 3
+        op_exp = 4
+        op_sum = 5
+        op_div = 6
+        op_export = 7
+        op_clear = 8
+
+        try:
+            # INIT (encrypt inputs into session)
+            init_desc = replace(
+                base,
+                flags=fe_flags(op_init),
+                tlwe_words=int(desc.tlwe_words),
+                glwe_words=0,
+                tlwe_src_addr=0,
+                glwe_dst_addr=0,
             )
-            if status_code != 0:
-                raise RuntimeError(f"gpu_runtime_service failed status_code={status_code} error_code={error_code}")
-            if resp_glwe_bytes > glwe_bytes:
-                raise RuntimeError(f"gpu_runtime_service glwe_bytes too large: got={resp_glwe_bytes} expect<={glwe_bytes}")
+            init_res = self._run_gpu_service(init_desc, fp64_payload, tlwe_word_bytes=WORD_BYTES, glwe_word_bytes=WORD_BYTES)
+            logging.info("func_stage cmd=%d op=init session=0x%x latency_ns=%d",
+                         desc.cmd_id, session_id, int(init_res.latency_ns))
 
-            glwe_payload = b""
-            if resp_glwe_bytes > 0:
-                glwe_payload = self._gpu_recv_exact(sock, resp_glwe_bytes)
+            # Stateless stages: no input/output payload; gpu_runtime_service operates on session state.
+            def run_stage(op: int) -> None:
+                stage_desc = replace(
+                    base,
+                    flags=fe_flags(op),
+                    tlwe_words=0,
+                    glwe_words=0,
+                    tlwe_src_addr=0,
+                    glwe_dst_addr=0,
+                )
+                stage_res = self._run_gpu_service(stage_desc, b"", tlwe_word_bytes=WORD_BYTES, glwe_word_bytes=WORD_BYTES)
+                logging.info("func_stage cmd=%d op=%d session=0x%x latency_ns=%d",
+                             desc.cmd_id, int(op), session_id, int(stage_res.latency_ns))
 
-        end_ns = int(time.time() * 1e9)
-        latency_fallback_ns = max(0, end_ns - start_ns)
-        latency_reported_ns = int(latency_ns) if int(latency_ns) > 0 else latency_fallback_ns
+            run_stage(op_max)
+            run_stage(op_shift)
+            run_stage(op_exp)
+            run_stage(op_sum)
+            run_stage(op_div)
 
-        if int(golden_mismatch) != 0:
+            export_desc = replace(
+                base,
+                flags=fe_flags(op_export),
+                tlwe_words=0,
+                glwe_words=int(desc.glwe_words),
+                tlwe_src_addr=0,
+                glwe_dst_addr=0,
+            )
+            export_res = self._run_gpu_service(export_desc, b"", tlwe_word_bytes=WORD_BYTES, glwe_word_bytes=WORD_BYTES)
+            logging.info("func_stage cmd=%d op=export session=0x%x latency_ns=%d",
+                         desc.cmd_id, session_id, int(export_res.latency_ns))
+
+            total_ns = int((time.time() - start) * 1e9)
+            return export_res.payload, total_ns
+        finally:
+            try:
+                clear_desc = replace(
+                    base,
+                    flags=fe_flags(op_clear),
+                    tlwe_words=0,
+                    glwe_words=0,
+                    tlwe_src_addr=0,
+                    glwe_dst_addr=0,
+                )
+                self._run_gpu_service(clear_desc, b"", tlwe_word_bytes=WORD_BYTES, glwe_word_bytes=WORD_BYTES)
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("func_stage clear failed: %s", exc)
+
+    def _run_gpu_service(
+        self,
+        desc: Descriptor,
+        tlwe_data: bytes,
+        *,
+        tlwe_word_bytes: int = WORD_BYTES,
+        glwe_word_bytes: int = WORD_BYTES,
+        tlwe_tail: bytes = b"",
+    ) -> GpuServiceResult:
+        ipc_desc = GpuIpcDescriptor(
+            cmd_id=int(desc.cmd_id),
+            mode=int(desc.mode),
+            flags=int(desc.flags),
+            tlwe_words=int(desc.tlwe_words),
+            glwe_words=int(desc.glwe_words),
+            tlwe_addr=int(desc.tlwe_src_addr),
+            glwe_addr=int(desc.glwe_dst_addr),
+            status_addr=int(desc.gpu_shared_addr),
+        )
+        res = run_gpu_service_ipc(
+            socket_path=str(self.gpu_socket),
+            desc=ipc_desc,
+            tlwe_data=tlwe_data,
+            tlwe_word_bytes=int(tlwe_word_bytes),
+            glwe_word_bytes=int(glwe_word_bytes),
+            timeout_s=float(self.gpu_timeout),
+            tlwe_tail=tlwe_tail,
+        )
+        if int(res.golden_mismatch) != 0:
             logging.warning(
                 "gpu_runtime_service golden_mismatch=%d cmd=%d mode=%d tlwe=%d glwe=%d",
-                int(golden_mismatch),
+                int(res.golden_mismatch),
                 desc.cmd_id,
                 desc.mode,
                 desc.tlwe_words,
                 desc.glwe_words,
             )
+        return res
 
-        if len(glwe_payload) < glwe_bytes:
-            glwe_payload = glwe_payload.ljust(glwe_bytes, b"\x00")
-        elif len(glwe_payload) > glwe_bytes:
-            glwe_payload = glwe_payload[:glwe_bytes]
+    def _compute_cb_premod(self, tlwe_data: bytes, tlwe_words: int) -> bytes:
+        expected_bytes = tlwe_words * WORD_BYTES
+        if len(tlwe_data) < expected_bytes:
+            raise RuntimeError(f"TLWE payload too short for premod: got={len(tlwe_data)} need={expected_bytes}")
 
-        return glwe_payload, latency_reported_ns, int(error_code), int(golden_mismatch)
+        # Match gpu_runtime_service::normalize_pre_modswitch() for Context::n_lvl2=2048.
+        # msize = 2 * n_lvl2 = 2 * (CB_STEP4_WORDS - 1)
+        msize = (CB_STEP4_WORDS - 1) * 2
+        interval = ((1 << 63) // msize) * 2
+        half_interval = interval // 2
+
+        out = bytearray(tlwe_words * PREMOD_WORD_BYTES)
+        for i in range(tlwe_words):
+            torus64 = struct.unpack_from("<Q", tlwe_data, i * WORD_BYTES)[0]
+            torus32 = torus64 & 0xFFFF_FFFF
+            temp = (torus32 << 32) + half_interval
+            premod = int(temp // interval)
+            struct.pack_into("<i", out, i * PREMOD_WORD_BYTES, premod)
+        return bytes(out)
 
     def _ensure_prewarm(self) -> None:
         if self._prewarmed or not self.prewarm:
@@ -466,21 +669,94 @@ class CsdBackend:
             if self.engine == "gpu":
                 tlwe_bytes = desc.tlwe_words * WORD_BYTES
                 tlwe_data = self._read_phys(desc.tlwe_src_addr, tlwe_bytes)
-                if desc.mode == 2 and (desc.flags & FLAG_STEP4_ONLY) != 0:
+                tlwe_payload_for_gpu = tlwe_data
+                tlwe_word_bytes_for_gpu = WORD_BYTES
+                glwe_word_bytes_for_gpu = WORD_BYTES
+                if desc.mode == 2 and (desc.flags & FLAG_PREMOD_INPUT) != 0:
+                    tlwe_payload_for_gpu = self._compute_cb_premod(tlwe_data, desc.tlwe_words)
+                    tlwe_word_bytes_for_gpu = PREMOD_WORD_BYTES
+                if desc.mode == 3 and (desc.flags & FLAG_FUNC_KSPBS_SPLIT) != 0:
+                    if (desc.flags & FLAG_FUNC_STAGED) != 0:
+                        raise RuntimeError("invalid flags: KSPBS_SPLIT and FUNC_STAGED are mutually exclusive")
+                    glwe_data, elapsed_ns, error_code, _ = self._run_kspbs_split(desc, tlwe_data)
+                    golden_mismatch = 0
+                elif desc.mode == 3 and (desc.flags & FLAG_FUNC_STAGED) != 0:
+                    glwe_data, elapsed_ns = self._run_function_eval_softmax_staged(desc, tlwe_data)
+                    error_code = 0
+                    golden_mismatch = 0
                     logging.info(
-                        "step4_only flag set; run GPU Step4 (glwe_words=%d) then CPU PrivKS (out_words=%d)",
+                        "metrics cmd=%d mode=%d flags=0x%02x tlwe_phys_bytes=%d tlwe_payload_bytes=%d "
+                        "glwe_out_bytes=%d func_split_total_ns=%d",
+                        desc.cmd_id,
+                        desc.mode,
+                        desc.flags,
+                        int(tlwe_bytes),
+                        int(desc.tlwe_words * WORD_BYTES),
+                        int(desc.glwe_words * WORD_BYTES),
+                        int(elapsed_ns),
+                    )
+                elif desc.mode == 2 and (desc.flags & FLAG_STEP4_ONLY) != 0:
+                    privks_impl = os.environ.get("CSD_PRIVKS_IMPL", "numpy").strip().lower()
+                    logging.info(
+                        "step4_only flag set; run GPU Step4 (glwe_words=%d) then backend PrivKS step5 (out_words=%d, impl=%s)",
                         CB_STEP4_WORDS,
                         desc.glwe_words,
+                        privks_impl,
                     )
                     step4_desc = replace(desc, glwe_words=CB_STEP4_WORDS)
-                    step4_payload, elapsed_ns, error_code, golden_mismatch = self._run_gpu_service(
-                        step4_desc, tlwe_data
+                    step4_res = self._run_gpu_service(
+                        step4_desc,
+                        tlwe_payload_for_gpu,
+                        tlwe_word_bytes=tlwe_word_bytes_for_gpu,
+                        glwe_word_bytes=glwe_word_bytes_for_gpu,
                     )
-                    step5_payload, step5_ns = self._run_privks_step4(desc, step4_payload)
+                    step5_payload, step5_ns = self._run_privks_step4(desc, step4_res.payload)
                     glwe_data = step5_payload
-                    elapsed_ns += step5_ns
+                    elapsed_ns = int(step4_res.latency_ns) + int(step5_ns)
+                    error_code = int(step4_res.error_code)
+                    golden_mismatch = int(step4_res.golden_mismatch)
+                    logging.info(
+                        "metrics cmd=%d mode=%d flags=0x%02x tlwe_phys_bytes=%d tlwe_payload_bytes=%d "
+                        "step4_gpu_out_bytes=%d step4_gpu_latency_ns=%d step4_woks_ns=%d step4_ks_ns=%d "
+                        "step5_out_bytes=%d step5_latency_ns=%d privks_impl=%s",
+                        desc.cmd_id,
+                        desc.mode,
+                        desc.flags,
+                        int(tlwe_bytes),
+                        int(desc.tlwe_words * tlwe_word_bytes_for_gpu),
+                        int(CB_STEP4_WORDS * glwe_word_bytes_for_gpu),
+                        int(step4_res.latency_ns),
+                        int(step4_res.woks_ns),
+                        int(step4_res.ks_ns),
+                        int(desc.glwe_words * WORD_BYTES),
+                        int(step5_ns),
+                        privks_impl,
+                    )
                 else:
-                    glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_gpu_service(desc, tlwe_data)
+                    gpu_res = self._run_gpu_service(
+                        desc,
+                        tlwe_payload_for_gpu,
+                        tlwe_word_bytes=tlwe_word_bytes_for_gpu,
+                        glwe_word_bytes=glwe_word_bytes_for_gpu,
+                    )
+                    glwe_data = gpu_res.payload
+                    elapsed_ns = int(gpu_res.latency_ns)
+                    error_code = int(gpu_res.error_code)
+                    golden_mismatch = int(gpu_res.golden_mismatch)
+                    logging.info(
+                        "metrics cmd=%d mode=%d flags=0x%02x tlwe_phys_bytes=%d tlwe_payload_bytes=%d "
+                        "glwe_out_bytes=%d gpu_latency_ns=%d woks_ns=%d ks_ns=%d resp_glwe_bytes=%d",
+                        desc.cmd_id,
+                        desc.mode,
+                        desc.flags,
+                        int(tlwe_bytes),
+                        int(desc.tlwe_words * tlwe_word_bytes_for_gpu),
+                        int(desc.glwe_words * WORD_BYTES),
+                        int(gpu_res.latency_ns),
+                        int(gpu_res.woks_ns),
+                        int(gpu_res.ks_ns),
+                        int(gpu_res.resp_glwe_bytes),
+                    )
                 if self.keep_outputs:
                     Path(f"/tmp/csd_tlwe_{desc.cmd_id}.bin").write_bytes(tlwe_data)
                     Path(f"/tmp/csd_glwe_{desc.cmd_id}.bin").write_bytes(glwe_data)
@@ -560,7 +836,10 @@ class CsdBackend:
             try:
                 payload = json.loads(line)
                 op = payload.get("op")
-                logging.info("RX op=%s payload=%s", op, payload)
+                if op == "mem_read":
+                    logging.debug("RX op=%s payload=%s", op, payload)
+                else:
+                    logging.info("RX op=%s payload=%s", op, payload)
                 if op == "ping":
                     resp = self.handle_ping()
                 elif op == "axil_write":
@@ -646,6 +925,13 @@ def main() -> int:
     try:
         backend.serve()
     finally:
+        if backend._privks_step4 is not None:
+            backend._privks_step4.close()
+        if backend._kspbs_split is not None:
+            try:
+                backend._kspbs_split.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
         if backend._listen_sock:
             backend._listen_sock.close()
         if backend._client_sock:

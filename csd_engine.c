@@ -30,6 +30,8 @@
 #define CSD_PREKS_LEN_STEP5       513u
 #define CSD_PREKS_MAX_WORDS       CSD_PREKS_LEN_VP_DEFAULT
 #define CSD_RESULT_LEN_DEFAULT    2049u
+/* Allow larger outputs for PBS primitives / debug; default stays small for legacy scripts. */
+#define CSD_RESULT_LEN_MAX        CSD_PREKS_LEN_VP_DEFAULT
 
 #define CSD_FLUSH_CYCLES          256u
 #define CSD_CYCLE_NS              5ULL    /* assume ~200 MHz fabric */
@@ -295,7 +297,7 @@ int nvmev_csd_init(struct nvmev_dev *dev)
 void nvmev_csd_exit(struct nvmev_dev *dev)
 {
 	struct nvmev_csd_ctx *ctx = dev ? dev->csd_priv : NULL;
-	size_t bounce_sz = CSD_RESULT_LEN_DEFAULT * sizeof(u64);
+	size_t bounce_sz = CSD_RESULT_LEN_MAX * sizeof(u64);
 	int i;
 
 	if (ctx && ctx->wq)
@@ -412,8 +414,8 @@ static bool csd_prepare_result(struct nvmev_dev *dev,
 		glwe_words = default_len;
 		if (glwe_words < 1)
 			glwe_words = 1;
-		if (glwe_words > CSD_RESULT_LEN_DEFAULT)
-			glwe_words = CSD_RESULT_LEN_DEFAULT;
+		if (glwe_words > CSD_RESULT_LEN_MAX)
+			glwe_words = CSD_RESULT_LEN_MAX;
 	}
 
 	cycles = (u64)CSD_FLUSH_CYCLES + tlwe_words + glwe_words + cdw12;
@@ -482,10 +484,10 @@ static void csd_worker(struct work_struct *work)
 		u64 status_q[4] = {0};
 		u32 base_cmd;
 		int rc;
-		size_t bounce_sz = CSD_RESULT_LEN_DEFAULT * sizeof(u64);
-		bool can_use_prp2_memmap = false;
-		bool can_use_slot_memmap = false;
-		phys_addr_t phys;
+			size_t bounce_sz = CSD_RESULT_LEN_MAX * sizeof(u64);
+			bool can_use_prp2_memmap = false;
+			bool can_use_slot_memmap = false;
+			phys_addr_t phys;
 			u64 prp2 = le64_to_cpu(job->cmd.common.prp2);
 			u64 prp1 = le64_to_cpu(job->cmd.common.prp1);
 			u64 prp1_orig = prp1;
@@ -496,8 +498,8 @@ static void csd_worker(struct work_struct *work)
 			 * window. Do NOT use memmap_start directly: it overlaps NVMe BAR,
 		 * doorbells, and MSI-X tables, and would corrupt admin queues.
 		 *
-		 * We pick storage_start + 1MB (i.e. memmap_start + 2MB) so it
-			 * won't overlap per-slot bounce stripes at storage_start.
+			 * We pick storage_start + 1MB (i.e. memmap_start + 2MB) so it
+			 * won't overlap per-slot bounce stripes (placed after this region).
 			 */
 			phys_addr_t tlwe_default = dev->config.storage_start + MB(1);
 			size_t tlwe_bytes = (size_t)tlwe_words * sizeof(u64);
@@ -549,14 +551,14 @@ static void csd_worker(struct work_struct *work)
 
 		/* Ensure bounce buffer exists */
 		if (!ctx->bounce_cpu[slot]) {
-			/* Prefer PRP2 if inside reserved memmap */
-			if (prp2 && dev->config.memmap_start && dev->config.memmap_size) {
-				phys_addr_t start = dev->config.memmap_start;
-				phys_addr_t end = start + dev->config.memmap_size;
-				phys_addr_t prp2_end = prp2 + (phys_addr_t)bounce_sz;
-				if (prp2 >= start && prp2_end <= end)
-					can_use_prp2_memmap = true;
-			}
+				/* Prefer PRP2 if inside reserved memmap */
+				if (prp2 && dev->config.memmap_start && dev->config.memmap_size) {
+					phys_addr_t start = dev->config.memmap_start;
+					phys_addr_t end = start + dev->config.memmap_size;
+					phys_addr_t prp2_end = prp2 + (phys_addr_t)bounce_sz;
+					if (prp2 >= start && prp2_end <= end)
+						can_use_prp2_memmap = true;
+				}
 
 			if (can_use_prp2_memmap) {
 				phys = prp2;
@@ -574,10 +576,24 @@ static void csd_worker(struct work_struct *work)
 				 * avoid clobbering NVMe BAR/doorbells that occupy the
 				 * first 1MB of memmap. Each slot gets a dedicated stripe.
 				 */
-				phys = dev->config.storage_start +
-				       (phys_addr_t)slot * bounce_sz;
-				can_use_slot_memmap = dev->config.storage_start &&
-					(phys + bounce_sz <= dev->config.storage_start + dev->config.storage_size);
+				phys_addr_t stripe_base = dev->config.storage_start + MB(2);
+				phys_addr_t stripe_end = stripe_base + (phys_addr_t)(bounce_sz * 16u);
+				if (dev->config.storage_start &&
+				    (stripe_end <= dev->config.storage_start + dev->config.storage_size)) {
+					/*
+					 * Reserve:
+					 *   - TLWE staging: storage_start + 1MB (memmap_start + 2MB)
+					 *   - Bounce stripes: storage_start + 2MB .. +2MB+16*bounce_sz
+					 *
+					 * This keeps glwe_dst_addr inside the memmap storage window so
+					 * user-space backend can access it via /dev/mem even when the
+					 * kernel enforces strict devmem (mmap of System RAM is blocked).
+					 */
+					phys = stripe_base + (phys_addr_t)slot * bounce_sz;
+					can_use_slot_memmap = true;
+				} else {
+					can_use_slot_memmap = false;
+				}
 
 				if (can_use_slot_memmap) {
 					ctx->bounce_cpu[slot] = memremap(phys, bounce_sz, MEMREMAP_WB);
