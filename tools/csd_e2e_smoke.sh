@@ -271,8 +271,10 @@ setup_keyset_flash() {
   local tmp_dev_hdr
   tmp_host_hdr="$(mktemp)"
   tmp_dev_hdr="$(mktemp)"
-  dd if="$keyset_host" of="$tmp_host_hdr" bs=512 count=1 status=none || true
-  sudo dd if="$DEV" of="$tmp_dev_hdr" bs=512 skip="$base_slba" count=1 status=none || true
+  # NOTE: Avoid `sudo dd ... of=/tmp/tmp.*` because some systems enable
+  # sticky-dir protections that deny root from truncating user-owned files in /tmp.
+  dd if="$keyset_host" of="$tmp_host_hdr" bs=4096 count=1 status=none
+  sudo dd if="$DEV" bs=4096 skip=$((base_slba / 8)) count=1 status=none >"$tmp_dev_hdr"
 
   if cmp -s "$tmp_host_hdr" "$tmp_dev_hdr"; then
     log "  - keyset header already matches on flash; skip programming"
@@ -284,20 +286,27 @@ setup_keyset_flash() {
   fi
   rm -f "$tmp_host_hdr" "$tmp_dev_hdr" >/dev/null 2>&1 || true
 
-  CSD_KEYSET_LOOPDEV="$(sudo losetup --find --show --offset $((base_slba * 512)) --sizelimit "$keyset_bytes" "$DEV")"
+  # Align up to 512B: losetup will otherwise truncate the tail and warn.
+  local keyset_bytes_aligned
+  keyset_bytes_aligned=$(( ((keyset_bytes + 511) / 512) * 512 ))
+
+  CSD_KEYSET_LOOPDEV="$(sudo losetup --find --show --offset $((base_slba * 512)) --sizelimit "$keyset_bytes_aligned" "$DEV")"
   if [ -z "${CSD_KEYSET_LOOPDEV:-}" ]; then
     echo "[err] failed to create loop device for keyset flash view" >&2
     exit 1
   fi
   log "  - keyset loopdev=$CSD_KEYSET_LOOPDEV"
+  # Allow the current user-mode gpu_runtime_service to read the loopdev.
+  sudo chown "$(id -u):$(id -g)" "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
+  sudo chmod 0644 "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
   KEYSET="$CSD_KEYSET_LOOPDEV"
   # Quick sanity: loopdev must expose the same header as the host keyset file.
   local tmp_loop_hdr
   local tmp_host_hdr2
   tmp_loop_hdr="$(mktemp)"
   tmp_host_hdr2="$(mktemp)"
-  dd if="$keyset_host" of="$tmp_host_hdr2" bs=512 count=1 status=none || true
-  sudo dd if="$KEYSET" of="$tmp_loop_hdr" bs=512 count=1 status=none || true
+  dd if="$keyset_host" of="$tmp_host_hdr2" bs=4096 count=1 status=none
+  sudo dd if="$KEYSET" bs=4096 count=1 status=none >"$tmp_loop_hdr"
   if ! cmp -s "$tmp_host_hdr2" "$tmp_loop_hdr"; then
     echo "[err] keyset loopdev header mismatch (host vs $KEYSET)" >&2
     rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
