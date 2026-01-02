@@ -37,6 +37,14 @@ CSD_KEYSET_FLASH_SLBA=${CSD_KEYSET_FLASH_SLBA:-}           # optional fixed slba
 CSD_KEYSET_FLASH_MARGIN_MB=${CSD_KEYSET_FLASH_MARGIN_MB:-64} # default guard band at end of dev
 CSD_KEYSET_LOOPDEV=""
 
+# Optional: keep session resources across repeated invocations.
+# When enabled, this script tries to reuse:
+#   - keyset(loopdev) view (for KEYSET)
+#   - gpu_runtime_service process (for ENGINE=gpu)
+# This reduces repeated multi-GB keyset import costs when driving a regression that invokes
+# csd_e2e_smoke.sh many times with SKIP_RELOAD=1.
+CSD_KEEP_SESSION=${CSD_KEEP_SESSION:-0}
+
 # gpu_runtime_service (only when ENGINE=gpu)
 GPU_SOCKET=${GPU_SOCKET:-/tmp/wop_gpu_runtime.sock}
 GPU_TIMEOUT=${GPU_TIMEOUT:-120}
@@ -73,6 +81,13 @@ DMESG_NEW_FILE=""
 SYSFS_BASE=/sys/module/nvmev/parameters
 TLWE_STAGE_DEC_DEFAULT=$((MEMMAP_START_HEX + 2 * 1024 * 1024))
 MEMMAP_START_DEC=""
+
+# Session state files (only when CSD_KEEP_SESSION=1).
+DEV_BASE="$(basename "$DEV")"
+GPU_SOCKET_BASE="$(basename "$GPU_SOCKET")"
+CSD_SESSION_DIR="${CSD_SESSION_DIR:-/tmp/csd_nvmevirt_session_${DEV_BASE}_${GPU_SOCKET_BASE}}"
+CSD_SESSION_KEYSET_LOOPDEV_FILE="${CSD_SESSION_KEYSET_LOOPDEV_FILE:-$CSD_SESSION_DIR/keyset_loopdev}"
+CSD_SESSION_GPU_LOG_FILE="${CSD_SESSION_GPU_LOG_FILE:-$CSD_SESSION_DIR/gpu_service_log}"
 
 if [ ! -f "$KEYSET" ]; then
   echo "[err] keyset not found: $KEYSET" >&2
@@ -123,17 +138,19 @@ cleanup() {
   # NOTE: use "[c]md" regex trick to avoid pkill matching/killing itself (bash would print "Killed ...").
   sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
   pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
-  if [ -n "${GPU_SERVICE_PID:-}" ]; then
-    kill "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
-    sleep 0.2
-    kill -9 "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
-  fi
-  # Be brutal: lingering gpu_runtime_service instances will accumulate VRAM and eventually OOM.
-  sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-  pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-  if [ -n "${CSD_KEYSET_LOOPDEV:-}" ]; then
-    sudo losetup -d "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
-    CSD_KEYSET_LOOPDEV=""
+  if [ "$CSD_KEEP_SESSION" != "1" ]; then
+    if [ -n "${GPU_SERVICE_PID:-}" ]; then
+      kill "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
+      sleep 0.2
+      kill -9 "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
+    fi
+    # Be brutal: lingering gpu_runtime_service instances will accumulate VRAM and eventually OOM.
+    sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+    pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+    if [ -n "${CSD_KEYSET_LOOPDEV:-}" ]; then
+      sudo losetup -d "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
+      CSD_KEYSET_LOOPDEV=""
+    fi
   fi
   if [ -z "${DMESG_OUT:-}" ] && [ -n "${DMESG_NEW_FILE:-}" ] && [ -f "$DMESG_NEW_FILE" ]; then
     rm -f "$DMESG_NEW_FILE" >/dev/null 2>&1 || true
@@ -219,6 +236,9 @@ setup_keyset_flash() {
   if [ "$CSD_KEYSET_IN_FLASH" != "1" ]; then
     return 0
   fi
+  if [ "$CSD_KEEP_SESSION" = "1" ]; then
+    mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
+  fi
   if [ ! -f "$KEYSET" ]; then
     echo "[err] CSD_KEYSET_IN_FLASH=1 requires host keyset file (KEYSET): $KEYSET" >&2
     exit 1
@@ -290,6 +310,35 @@ setup_keyset_flash() {
   local keyset_bytes_aligned
   keyset_bytes_aligned=$(( ((keyset_bytes + 511) / 512) * 512 ))
 
+  if [ "$CSD_KEEP_SESSION" = "1" ] && [ -f "$CSD_SESSION_KEYSET_LOOPDEV_FILE" ]; then
+    local saved_loop
+    saved_loop="$(cat "$CSD_SESSION_KEYSET_LOOPDEV_FILE" 2>/dev/null || true)"
+    if [ -n "$saved_loop" ] && [ -b "$saved_loop" ]; then
+      local loop_name
+      loop_name="$(basename "$saved_loop")"
+      local loop_sys="/sys/block/${loop_name}/loop"
+      if [ -r "$loop_sys/backing_file" ] && [ -r "$loop_sys/offset" ] && [ -r "$loop_sys/sizelimit" ]; then
+        local backing_file
+        local offset_bytes
+        local sizelimit_bytes
+        backing_file="$(cat "$loop_sys/backing_file" 2>/dev/null || true)"
+        offset_bytes="$(cat "$loop_sys/offset" 2>/dev/null || true)"
+        sizelimit_bytes="$(cat "$loop_sys/sizelimit" 2>/dev/null || true)"
+        if [ -n "$backing_file" ] && [ "$backing_file" = "$DEV" ] && \
+           [ "$offset_bytes" = "$((base_slba * 512))" ] && \
+           { [ "$sizelimit_bytes" = "0" ] || [ "$sizelimit_bytes" -ge "$keyset_bytes_aligned" ]; }; then
+          CSD_KEYSET_LOOPDEV="$saved_loop"
+          log "  - reuse existing keyset loopdev from session: $CSD_KEYSET_LOOPDEV"
+          sudo chown "$(id -u):$(id -g)" "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
+          sudo chmod 0644 "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
+          KEYSET="$CSD_KEYSET_LOOPDEV"
+          cfg "keyset(loopdev)" "$KEYSET"
+          return 0
+        fi
+      fi
+    fi
+  fi
+
   CSD_KEYSET_LOOPDEV="$(sudo losetup --find --show --offset $((base_slba * 512)) --sizelimit "$keyset_bytes_aligned" "$DEV")"
   if [ -z "${CSD_KEYSET_LOOPDEV:-}" ]; then
     echo "[err] failed to create loop device for keyset flash view" >&2
@@ -314,41 +363,70 @@ setup_keyset_flash() {
   fi
   rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
   cfg "keyset(loopdev)" "$KEYSET"
+  if [ "$CSD_KEEP_SESSION" = "1" ]; then
+    echo "$KEYSET" >"$CSD_SESSION_KEYSET_LOOPDEV_FILE"
+  fi
 }
 
 setup_keyset_flash
 
 if [ "$ENGINE" = "gpu" ]; then
   step "2/6" "Start gpu_runtime_service"
-  mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
-  sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
-  sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
-  sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-  pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-
-  if [ "$CSD_KEYSET_IN_FLASH" = "1" ]; then
-    export WOP_GPU_KEY_IMPORT="$KEYSET"
-    export WOP_GPU_KEY_EXPORT="$KEYSET"
-  else
-    export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$KEYSET}"
-    export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$KEYSET}"
-  fi
-  export WOP_GPU_FORCE_CPU_WOKS="${WOP_GPU_FORCE_CPU_WOKS:-1}"
-  export WOP_GPU_CPU_THREADS="${WOP_GPU_CPU_THREADS:-16}"
-
-  "$GPU_SERVICE_BIN" "$GPU_SOCKET" > "$GPU_SERVICE_LOG" 2>&1 &
-  GPU_SERVICE_PID=$!
-
-  for _ in $(seq 1 60); do
-    if [ -S "$GPU_SOCKET" ]; then
-      break
+  if [ "$CSD_KEEP_SESSION" = "1" ]; then
+    mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
+    if [ -f "$CSD_SESSION_GPU_LOG_FILE" ]; then
+      session_gpu_log="$(cat "$CSD_SESSION_GPU_LOG_FILE" 2>/dev/null || true)"
+      if [ -n "${session_gpu_log:-}" ]; then
+        # Ensure per-invocation log path points to the session log (symlink) for downstream parsers.
+        if [ "$GPU_SERVICE_LOG" != "$session_gpu_log" ]; then
+          ln -sf "$session_gpu_log" "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
+        fi
+        GPU_SERVICE_LOG="$session_gpu_log"
+      fi
+    else
+      echo "$GPU_SERVICE_LOG" >"$CSD_SESSION_GPU_LOG_FILE"
     fi
-    sleep 1
-  done
-  if [ ! -S "$GPU_SOCKET" ]; then
-    echo "[2/6][err] gpu_runtime_service socket not ready: $GPU_SOCKET" >&2
-    tail -n 120 "$GPU_SERVICE_LOG" || true
-    exit 1
+  fi
+
+  mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
+  gpu_reuse=0
+  if [ "$CSD_KEEP_SESSION" = "1" ] && [ -S "$GPU_SOCKET" ]; then
+    if pgrep -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1; then
+      gpu_reuse=1
+    fi
+  fi
+  if [ "$gpu_reuse" = "1" ]; then
+    log "  - CSD_KEEP_SESSION=1: reuse existing gpu_runtime_service ($GPU_SOCKET)"
+  else
+    sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
+    sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
+    sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+    pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+
+    if [ "$CSD_KEYSET_IN_FLASH" = "1" ]; then
+      export WOP_GPU_KEY_IMPORT="$KEYSET"
+      export WOP_GPU_KEY_EXPORT="$KEYSET"
+    else
+      export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$KEYSET}"
+      export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$KEYSET}"
+    fi
+    export WOP_GPU_FORCE_CPU_WOKS="${WOP_GPU_FORCE_CPU_WOKS:-1}"
+    export WOP_GPU_CPU_THREADS="${WOP_GPU_CPU_THREADS:-16}"
+
+    "$GPU_SERVICE_BIN" "$GPU_SOCKET" > "$GPU_SERVICE_LOG" 2>&1 &
+    GPU_SERVICE_PID=$!
+
+    for _ in $(seq 1 60); do
+      if [ -S "$GPU_SOCKET" ]; then
+        break
+      fi
+      sleep 1
+    done
+    if [ ! -S "$GPU_SOCKET" ]; then
+      echo "[2/6][err] gpu_runtime_service socket not ready: $GPU_SOCKET" >&2
+      tail -n 120 "$GPU_SERVICE_LOG" || true
+      exit 1
+    fi
   fi
 else
   step "2/6" "Skip gpu_runtime_service (ENGINE=$ENGINE)"
