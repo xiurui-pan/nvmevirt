@@ -954,6 +954,22 @@ class CsdBackend:
                 logging.warning("slot %d cmd_id=%d stale complete (current=%s), skip status update",
                                 slot, desc.cmd_id, self.slot_cmd_id.get(slot))
                 return
+
+            # If FTL emu delay injection is enabled, reflect the injected sleep in the reported
+            # latency so nvmevirt status/metrics stay consistent with wall time.
+            reported_latency_ns = int(elapsed_ns)
+            if self._ftl_emu is not None:
+                try:
+                    cfg = getattr(self._ftl_emu, "cfg", None)
+                    if cfg is not None and bool(getattr(cfg, "delay", False)):
+                        scale = float(getattr(cfg, "delay_scale", 1.0))
+                        if scale <= 0:
+                            scale = 1.0
+                        ftl_delay_ns = int((int(ftl_tlwe_ns) + int(ftl_glwe_ns)) * scale)
+                        if ftl_delay_ns > 0:
+                            reported_latency_ns += ftl_delay_ns
+                except Exception:  # noqa: BLE001
+                    pass
             status_word = WOP_STATUS_COMPLETE
             if golden_mismatch != 0:
                 status_word = WOP_STATUS_ERROR
@@ -990,7 +1006,7 @@ class CsdBackend:
             status_qwords = [
                 ((int(desc.cmd_id) & 0xFFFF) << 48) | ((reserved0 & 0xFFFF) << 32) | (reserved1 & 0xFFFFFFFF),
                 ((int(error_code) & 0xFFFF_FFFF) << 32) | (int(status_word) & 0xFFFF_FFFF),
-                int(elapsed_ns) & 0xFFFF_FFFF_FFFF_FFFF,
+                int(reported_latency_ns) & 0xFFFF_FFFF_FFFF_FFFF,
                 int(time.time() * 1e9) & 0xFFFF_FFFF_FFFF_FFFF,
             ]
             self._tb_write_qwords(status_addr, status_qwords)
@@ -1001,7 +1017,7 @@ class CsdBackend:
                 desc.mode,
                 desc.tlwe_words,
                 desc.glwe_words,
-                int(elapsed_ns),
+                int(reported_latency_ns),
                 int(golden_mismatch),
                 status_word,
             )
