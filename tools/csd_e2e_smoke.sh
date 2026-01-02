@@ -30,6 +30,13 @@ CSD_USE_PRP=${CSD_USE_PRP:-0} # 1: send TLWE via PRP buffer (skip /dev/mem stagi
 TLWE_STAGE_BYTES=${TLWE_STAGE_BYTES:-} # optional: stage extra tail bytes beyond TLWE_WORDS*8
 GPU_SHARED_ADDR=${GPU_SHARED_ADDR:-0}  # cdw13/cdw14 passthrough (backend-only params)
 
+# Optional: place keyset on nvmevirt "flash" (namespace LBA space) and pass it via a loop device.
+# This is closer to the OpenSSD model (key data lives on flash; firmware loads from flash).
+CSD_KEYSET_IN_FLASH=${CSD_KEYSET_IN_FLASH:-0}
+CSD_KEYSET_FLASH_SLBA=${CSD_KEYSET_FLASH_SLBA:-}           # optional fixed slba (512B sectors)
+CSD_KEYSET_FLASH_MARGIN_MB=${CSD_KEYSET_FLASH_MARGIN_MB:-64} # default guard band at end of dev
+CSD_KEYSET_LOOPDEV=""
+
 # gpu_runtime_service (only when ENGINE=gpu)
 GPU_SOCKET=${GPU_SOCKET:-/tmp/wop_gpu_runtime.sock}
 GPU_TIMEOUT=${GPU_TIMEOUT:-120}
@@ -124,6 +131,10 @@ cleanup() {
   # Be brutal: lingering gpu_runtime_service instances will accumulate VRAM and eventually OOM.
   sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
   pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+  if [ -n "${CSD_KEYSET_LOOPDEV:-}" ]; then
+    sudo losetup -d "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
+    CSD_KEYSET_LOOPDEV=""
+  fi
   if [ -z "${DMESG_OUT:-}" ] && [ -n "${DMESG_NEW_FILE:-}" ] && [ -f "$DMESG_NEW_FILE" ]; then
     rm -f "$DMESG_NEW_FILE" >/dev/null 2>&1 || true
   fi
@@ -163,6 +174,7 @@ if [ -n "$GOLDEN" ]; then
   cfg "golden" "$GOLDEN"
 fi
 cfg "csd_use_prp" "$CSD_USE_PRP"
+cfg "csd_keyset_in_flash" "$CSD_KEYSET_IN_FLASH"
 cfg "gpu_shared_addr" "$GPU_SHARED_ADDR"
 cfg "csd_privks_impl" "${CSD_PRIVKS_IMPL:-numpy}"
 cfg "backend_log" "$BACKEND_LOG"
@@ -203,6 +215,100 @@ if [ -r "$SYSFS_BASE/memmap_start" ]; then
   MEMMAP_START_DEC="$(cat "$SYSFS_BASE/memmap_start" 2>/dev/null || true)"
 fi
 
+setup_keyset_flash() {
+  if [ "$CSD_KEYSET_IN_FLASH" != "1" ]; then
+    return 0
+  fi
+  if [ ! -f "$KEYSET" ]; then
+    echo "[err] CSD_KEYSET_IN_FLASH=1 requires host keyset file (KEYSET): $KEYSET" >&2
+    exit 1
+  fi
+
+  local keyset_host="$KEYSET"
+  local keyset_bytes
+  keyset_bytes="$(stat -c %s "$keyset_host" 2>/dev/null || true)"
+  if [ -z "$keyset_bytes" ]; then
+    echo "[err] failed to stat keyset file: $keyset_host" >&2
+    exit 1
+  fi
+
+  local dev_base
+  dev_base="$(basename "$DEV")"
+  local dev_sectors
+  dev_sectors="$(cat "/sys/block/${dev_base}/size" 2>/dev/null || true)"
+  if [ -z "$dev_sectors" ]; then
+    echo "[err] failed to read /sys/block/${dev_base}/size for dev=$DEV" >&2
+    exit 1
+  fi
+
+  local keyset_sectors
+  keyset_sectors=$(( (keyset_bytes + 511) / 512 ))
+  local margin_sectors
+  margin_sectors=$(( (CSD_KEYSET_FLASH_MARGIN_MB * 1024 * 1024) / 512 ))
+
+  local base_slba
+  if [ -n "${CSD_KEYSET_FLASH_SLBA:-}" ]; then
+    base_slba="$CSD_KEYSET_FLASH_SLBA"
+  else
+    base_slba=$(( dev_sectors - keyset_sectors - margin_sectors ))
+  fi
+  # Align to 4KB (8x512B) to keep mmap offsets sane.
+  base_slba=$(( (base_slba / 8) * 8 ))
+  if [ "$base_slba" -le 0 ]; then
+    echo "[err] keyset base_slba invalid: $base_slba (dev_sectors=$dev_sectors keyset_sectors=$keyset_sectors)" >&2
+    exit 1
+  fi
+  if [ $((base_slba + keyset_sectors)) -ge "$dev_sectors" ]; then
+    echo "[err] keyset does not fit: base_slba=$base_slba keyset_sectors=$keyset_sectors dev_sectors=$dev_sectors" >&2
+    exit 1
+  fi
+
+  step "1.5/6" "Provision keyset into nvmevirt flash + loopdev"
+  log "  - keyset_host=$keyset_host bytes=$keyset_bytes"
+  log "  - keyset_flash slba=$base_slba (margin_mb=$CSD_KEYSET_FLASH_MARGIN_MB)"
+
+  local tmp_host_hdr
+  local tmp_dev_hdr
+  tmp_host_hdr="$(mktemp)"
+  tmp_dev_hdr="$(mktemp)"
+  dd if="$keyset_host" of="$tmp_host_hdr" bs=512 count=1 status=none || true
+  sudo dd if="$DEV" of="$tmp_dev_hdr" bs=512 skip="$base_slba" count=1 status=none || true
+
+  if cmp -s "$tmp_host_hdr" "$tmp_dev_hdr"; then
+    log "  - keyset header already matches on flash; skip programming"
+  else
+    log "  - programming keyset to $DEV (this can take a while)..."
+    # Use 4KB blocks so seek aligns with base_slba/8.
+    sudo dd if="$keyset_host" of="$DEV" bs=4096 seek=$((base_slba / 8)) status=progress
+    sudo sync
+  fi
+  rm -f "$tmp_host_hdr" "$tmp_dev_hdr" >/dev/null 2>&1 || true
+
+  CSD_KEYSET_LOOPDEV="$(sudo losetup --find --show --offset $((base_slba * 512)) --sizelimit "$keyset_bytes" "$DEV")"
+  if [ -z "${CSD_KEYSET_LOOPDEV:-}" ]; then
+    echo "[err] failed to create loop device for keyset flash view" >&2
+    exit 1
+  fi
+  log "  - keyset loopdev=$CSD_KEYSET_LOOPDEV"
+  KEYSET="$CSD_KEYSET_LOOPDEV"
+  # Quick sanity: loopdev must expose the same header as the host keyset file.
+  local tmp_loop_hdr
+  local tmp_host_hdr2
+  tmp_loop_hdr="$(mktemp)"
+  tmp_host_hdr2="$(mktemp)"
+  dd if="$keyset_host" of="$tmp_host_hdr2" bs=512 count=1 status=none || true
+  sudo dd if="$KEYSET" of="$tmp_loop_hdr" bs=512 count=1 status=none || true
+  if ! cmp -s "$tmp_host_hdr2" "$tmp_loop_hdr"; then
+    echo "[err] keyset loopdev header mismatch (host vs $KEYSET)" >&2
+    rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
+    exit 1
+  fi
+  rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
+  cfg "keyset(loopdev)" "$KEYSET"
+}
+
+setup_keyset_flash
+
 if [ "$ENGINE" = "gpu" ]; then
   step "2/6" "Start gpu_runtime_service"
   mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
@@ -211,8 +317,13 @@ if [ "$ENGINE" = "gpu" ]; then
   sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
   pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
 
-  export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$KEYSET}"
-  export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$KEYSET}"
+  if [ "$CSD_KEYSET_IN_FLASH" = "1" ]; then
+    export WOP_GPU_KEY_IMPORT="$KEYSET"
+    export WOP_GPU_KEY_EXPORT="$KEYSET"
+  else
+    export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$KEYSET}"
+    export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$KEYSET}"
+  fi
   export WOP_GPU_FORCE_CPU_WOKS="${WOP_GPU_FORCE_CPU_WOKS:-1}"
   export WOP_GPU_CPU_THREADS="${WOP_GPU_CPU_THREADS:-16}"
 
