@@ -136,7 +136,7 @@ step() { printf '\n[%s] %s\n' "$1" "$2"; }
 
 print_backend_excerpt() {
   local log_path="$1"
-  local pat="doorbell cmd_id=|failed:|PermissionError|Traceback|RuntimeError|metrics cmd=|glwe_addr=0x"
+  local pat="doorbell cmd_id=|\\[DESC_RING\\]|\\[FTL_EMU\\]|failed:|PermissionError|Traceback|RuntimeError|metrics cmd=|glwe_addr=0x"
   if [ -z "$log_path" ] || [ ! -f "$log_path" ]; then
     echo "[err] backend log not found: $log_path" >&2
     return 0
@@ -258,6 +258,27 @@ BACKEND_ENV=()
 if [ -n "${CSD_PRIVKS_IMPL:-}" ]; then
   BACKEND_ENV+=(CSD_PRIVKS_IMPL="$CSD_PRIVKS_IMPL")
 fi
+for v in \
+  CSD_FTL_EMU \
+  CSD_FTL_PROFILE \
+  CSD_FTL_PROFILE_NAME \
+  CSD_FTL_CHANNELS \
+  CSD_FTL_PAGE_WORDS \
+  CSD_FTL_WINDOW_BYTES \
+  CSD_FTL_CYCLE_NS \
+  CSD_FTL_TLWE_BASE_CYCLES \
+  CSD_FTL_TLWE_MISS_PENALTY \
+  CSD_FTL_GLWE_BASE_CYCLES \
+  CSD_FTL_GLWE_MISS_PENALTY \
+  CSD_FTL_HIT_BONUS_CYCLES \
+  CSD_FTL_CONFLICT_CYCLES \
+  CSD_FTL_DELAY \
+  CSD_FTL_DELAY_SCALE \
+; do
+  if [ -n "${!v:-}" ]; then
+    BACKEND_ENV+=("$v=${!v}")
+  fi
+done
 sudo env "${BACKEND_ENV[@]}" python3 "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" > "$BACKEND_LOG" 2>&1 &
 
 for _ in $(seq 1 10); do

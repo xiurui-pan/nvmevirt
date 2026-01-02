@@ -26,6 +26,7 @@ Future work will wire vendor-specific commands (0xC0+) to the bridge so that NVM
     --keyset ../hpu_fpga_fin/tmp_assets/wop_keyset.bin \
     --cpu-runner ../hpu_fpga_fin/sw/gpu_runtime_service/build-clean/cpu_reference_runner
   ```
+  - OpenSSD/FTL no-hardware emulation: set `CSD_FTL_EMU=1` to enable a lightweight OpenSSD-like FTL staging model and ring(doorbell/ACK) logs in the backend (`[FTL_EMU]` / `[DESC_RING]`).
   Ensure `host_ctrl_socket_path=/tmp/wop_host_ctrl.sock` is passed when loading `nvmev.ko`. This backend is a drop-in for early end-to-end validation; GPU/P2P paths remain unchanged.
 - Quick e2e (CPU backend): prepare TLWE data, then run
   ```bash

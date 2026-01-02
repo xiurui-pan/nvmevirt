@@ -55,6 +55,16 @@ try:
 except Exception:
     KspbsSplitEngine = None  # type: ignore[assignment]
 
+# Optional OpenSSD-like FTL staging model (software, no hardware required).
+_HAVE_FTL_EMU = False
+try:
+    from csd_ftl_emu import FtlEmu, FtlEmuConfig  # type: ignore
+
+    _HAVE_FTL_EMU = True
+except Exception:
+    FtlEmu = None  # type: ignore[assignment]
+    FtlEmuConfig = None  # type: ignore[assignment]
+
 # Mirror RTL/TB addresses
 TB_DESC_BASE_ADDR = 0x0020
 TB_STATUS_BASE_ADDR = 0x0040
@@ -65,6 +75,7 @@ TB_CTRL_DESC_PTR_HI_ADDR = 0x000C
 
 WOP_CTRL_CMD_MODE_SHIFT = 16
 WOP_CTRL_CMD_DOORBELL_MASK = 0x8000_0000
+WOP_CTRL_CMD_ACK_MASK = 0x4000_0000
 
 WOP_STATUS_PENDING = 0x0000_0001
 WOP_STATUS_COMPLETE = 0x0000_0002
@@ -136,11 +147,98 @@ class CsdBackend:
         self.tb_mem: Dict[int, bytes] = {}
         self.tb_mem_lock = threading.Lock()
         self.slot_cmd_id: Dict[int, int] = {}
+        self._ring_lock = threading.Lock()
+        self._ring_busy_mask = 0  # bit[i]=1 => slot i busy (released by ACK)
+        self._ring_release_count = 0
         self._listen_sock: Optional[socket.socket] = None
         self._client_sock: Optional[socket.socket] = None
         self._prewarmed = False
         self._privks_step4: Optional[PrivksStep4] = None
         self._kspbs_split: Optional[object] = None
+        self._ftl_emu: Optional[object] = None
+
+        self._init_ftl_emu()
+
+    def _init_ftl_emu(self) -> None:
+        enable = os.environ.get("CSD_FTL_EMU", "0").strip() not in ("0", "false", "False", "")
+        if not enable:
+            return
+        if not _HAVE_FTL_EMU:
+            logging.warning("CSD_FTL_EMU=1 but csd_ftl_emu import failed; disable FTL emu")
+            return
+
+        def env_int(name: str, default: int) -> int:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return int(default)
+            try:
+                return int(raw, 0)
+            except Exception:  # noqa: BLE001
+                logging.warning("[FTL_EMU][CFG] invalid int %s=%r, using default=%d", name, raw, default)
+                return int(default)
+
+        def env_float(name: str, default: float) -> float:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return float(default)
+            try:
+                return float(raw)
+            except Exception:  # noqa: BLE001
+                logging.warning("[FTL_EMU][CFG] invalid float %s=%r, using default=%f", name, raw, default)
+                return float(default)
+
+        profile = os.environ.get("CSD_FTL_PROFILE", os.environ.get("CSD_FTL_PROFILE_NAME", "daisyplus")).strip()
+        # DaisyPlus-ish defaults (matching docs/mock_gpu_perf_plan.md conventions).
+        defaults = {
+            "channels": 8,
+            "page_words": 256,
+            "window_bytes": 4096,
+            "cycle_ns": 5,
+            "tlwe_base_cycles": 2000,
+            "tlwe_miss_penalty": 5200,
+            "glwe_base_cycles": 4800,
+            "glwe_miss_penalty": 5200,
+            "hit_bonus_cycles": 0,
+            "conflict_cycles": 0,
+        }
+        if profile and profile.lower() != "daisyplus":
+            logging.info("[FTL_EMU][CFG] unknown profile=%s; using daisyplus-like defaults", profile)
+
+        delay = os.environ.get("CSD_FTL_DELAY", "0").strip() not in ("0", "false", "False", "")
+        cfg = FtlEmuConfig(
+            enabled=True,
+            profile=profile or "daisyplus",
+            channels=env_int("CSD_FTL_CHANNELS", defaults["channels"]),
+            page_words=env_int("CSD_FTL_PAGE_WORDS", defaults["page_words"]),
+            window_bytes=env_int("CSD_FTL_WINDOW_BYTES", defaults["window_bytes"]),
+            cycle_ns=env_int("CSD_FTL_CYCLE_NS", defaults["cycle_ns"]),
+            tlwe_base_cycles=env_int("CSD_FTL_TLWE_BASE_CYCLES", defaults["tlwe_base_cycles"]),
+            tlwe_miss_penalty=env_int("CSD_FTL_TLWE_MISS_PENALTY", defaults["tlwe_miss_penalty"]),
+            glwe_base_cycles=env_int("CSD_FTL_GLWE_BASE_CYCLES", defaults["glwe_base_cycles"]),
+            glwe_miss_penalty=env_int("CSD_FTL_GLWE_MISS_PENALTY", defaults["glwe_miss_penalty"]),
+            hit_bonus_cycles=env_int("CSD_FTL_HIT_BONUS_CYCLES", defaults["hit_bonus_cycles"]),
+            conflict_cycles=env_int("CSD_FTL_CONFLICT_CYCLES", defaults["conflict_cycles"]),
+            delay=bool(delay),
+            delay_scale=env_float("CSD_FTL_DELAY_SCALE", 1.0),
+        )
+        self._ftl_emu = FtlEmu(cfg, word_bytes=WORD_BYTES)
+        logging.info(
+            "[FTL_EMU][CFG] enable=1 profile=%s channels=%d page_words=%d window_bytes=%d cycle_ns=%d "
+            "tlwe_base=%d tlwe_miss=%d glwe_base=%d glwe_miss=%d hit_bonus=%d conflict=%d delay=%d scale=%g",
+            cfg.profile,
+            int(cfg.channels),
+            int(cfg.page_words),
+            int(cfg.window_bytes),
+            int(cfg.cycle_ns),
+            int(cfg.tlwe_base_cycles),
+            int(cfg.tlwe_miss_penalty),
+            int(cfg.glwe_base_cycles),
+            int(cfg.glwe_miss_penalty),
+            int(cfg.hit_bonus_cycles),
+            int(cfg.conflict_cycles),
+            int(cfg.delay),
+            float(cfg.delay_scale),
+        )
 
     def _tb_write_qwords(self, addr: int, qwords: List[int]) -> None:
         buf = _qwords_to_bytes(qwords).ljust(32, b"\x00")
@@ -158,14 +256,19 @@ class CsdBackend:
 
     def handle_axil_write(self, payload: dict) -> dict:
         addr = int(payload["addr"])
-        data = int(payload["data"])
-        if addr == TB_CTRL_CMD_ADDR and (data & WOP_CTRL_CMD_DOORBELL_MASK):
+        data_raw = payload["data"]
+        data = int(data_raw, 0) if isinstance(data_raw, str) else int(data_raw)
+        if addr == TB_CTRL_CMD_ADDR:
             cmd_id = data & 0xFFFF
             mode = (data >> WOP_CTRL_CMD_MODE_SHIFT) & 0x3
-            # Run compute asynchronously to keep socket reply within 1s timeout
-            threading.Thread(
-                target=self._on_doorbell, args=(cmd_id, mode), daemon=True
-            ).start()
+            if (data & WOP_CTRL_CMD_ACK_MASK) != 0:
+                self._on_host_ack(cmd_id, mode)
+            if (data & WOP_CTRL_CMD_DOORBELL_MASK) != 0:
+                if self._try_accept_doorbell(cmd_id, mode):
+                    # Run compute asynchronously to keep socket reply within 1s timeout
+                    threading.Thread(
+                        target=self._on_doorbell, args=(cmd_id, mode), daemon=True
+                    ).start()
         return {"status": "ok"}
 
     def handle_mem_write(self, payload: dict) -> dict:
@@ -194,6 +297,60 @@ class CsdBackend:
 
     def handle_notify_cmd(self, payload: dict) -> dict:
         return {"status": "ok"}
+
+    def _slot_from_cmd_id(self, cmd_id: int) -> int:
+        return int(cmd_id) & 0xF  # ring capacity 16
+
+    def _try_accept_doorbell(self, cmd_id: int, mode: int) -> bool:
+        slot = self._slot_from_cmd_id(cmd_id)
+        with self._ring_lock:
+            if (self._ring_busy_mask >> slot) & 0x1:
+                logging.warning(
+                    "[DESC_RING][REJECT] doorbell while busy: cmd_id=%d slot=%d mode=%d busy_mask=0x%04x",
+                    int(cmd_id),
+                    int(slot),
+                    int(mode),
+                    int(self._ring_busy_mask & 0xFFFF),
+                )
+                # Best-effort: flip the status to ERROR so pollers won't hang forever.
+                status_addr = TB_STATUS_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
+                status_qwords = [
+                    (int(cmd_id) & 0xFFFF) << 48,
+                    ((0x4442_0000 | (int(slot) & 0xFFFF)) << 32) | int(WOP_STATUS_ERROR),
+                    0,
+                    int(time.time() * 1e9),
+                ]
+                self._tb_write_qwords(status_addr, status_qwords)
+                return False
+            self._ring_busy_mask |= 1 << slot
+            logging.info(
+                "[DESC_RING][BUSY] doorbell accepted: cmd_id=%d slot=%d mode=%d busy_mask=0x%04x",
+                int(cmd_id),
+                int(slot),
+                int(mode),
+                int(self._ring_busy_mask & 0xFFFF),
+            )
+            return True
+
+    def _on_host_ack(self, cmd_id: int, mode: int) -> None:
+        slot = self._slot_from_cmd_id(cmd_id)
+        with self._ring_lock:
+            was_busy = (self._ring_busy_mask >> slot) & 0x1
+            self._ring_busy_mask &= ~(1 << slot)
+            self._ring_release_count += 1
+            logging.info(
+                "[DESC_RING][RELEASE] host_ack cmd_id=%d slot=%d mode=%d was_busy=%d busy_mask=0x%04x release=%d",
+                int(cmd_id),
+                int(slot),
+                int(mode),
+                int(was_busy),
+                int(self._ring_busy_mask & 0xFFFF),
+                int(self._ring_release_count),
+            )
+            self.slot_cmd_id.pop(slot, None)
+            # Best-effort: clear descriptor/status so subsequent runs don't accidentally reuse stale data.
+            self._tb_write_qwords(TB_DESC_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES, [0, 0, 0, 0])
+            self._tb_write_qwords(TB_STATUS_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES, [0, 0, 0, 0])
 
     # --- Doorbell compute path ---
     def _parse_descriptor(self, slot: int) -> Optional[Descriptor]:
@@ -628,7 +785,7 @@ class CsdBackend:
         os.pwrite(self.mem_fd, data, phys_addr)
 
     def _on_doorbell(self, cmd_id: int, mode: int) -> None:
-        slot = cmd_id & 0xF  # ring capacity 16
+        slot = self._slot_from_cmd_id(cmd_id)
         desc = None
         for _ in range(20):
             desc = self._parse_descriptor(slot)
@@ -666,8 +823,25 @@ class CsdBackend:
             elapsed_ns = 0
             golden_mismatch = 0
             error_code = 0
+            ftl_tlwe = None
+            ftl_glwe = None
+            ftl_hits = 0
+            ftl_misses = 0
+            ftl_ch_mask = 0
+            ftl_tlwe_ns = 0
+            ftl_glwe_ns = 0
+            ftl_tlwe_pages = 0
+            ftl_glwe_pages = 0
             if self.engine == "gpu":
                 tlwe_bytes = desc.tlwe_words * WORD_BYTES
+                if self._ftl_emu is not None:
+                    ftl_tlwe = self._ftl_emu.stage(
+                        kind="tlwe",
+                        phys_addr=int(desc.tlwe_src_addr),
+                        size_bytes=int(tlwe_bytes),
+                    )
+                    ftl_tlwe_ns = int(ftl_tlwe.latency_ns)
+                    self._ftl_emu.maybe_sleep(ftl_tlwe_ns)
                 tlwe_data = self._read_phys(desc.tlwe_src_addr, tlwe_bytes)
                 tlwe_payload_for_gpu = tlwe_data
                 tlwe_word_bytes_for_gpu = WORD_BYTES
@@ -757,6 +931,13 @@ class CsdBackend:
                         int(gpu_res.ks_ns),
                         int(gpu_res.resp_glwe_bytes),
                     )
+                if self._ftl_emu is not None:
+                    ftl_glwe = self._ftl_emu.stage(
+                        kind="glwe",
+                        phys_addr=int(desc.glwe_dst_addr),
+                        size_bytes=int(desc.glwe_words * WORD_BYTES),
+                    )
+                    ftl_glwe_ns = int(ftl_glwe.latency_ns)
                 if self.keep_outputs:
                     Path(f"/tmp/csd_tlwe_{desc.cmd_id}.bin").write_bytes(tlwe_data)
                     Path(f"/tmp/csd_glwe_{desc.cmd_id}.bin").write_bytes(glwe_data)
@@ -767,6 +948,8 @@ class CsdBackend:
                 desc.glwe_dst_addr,
                 _pad_payload(glwe_data, desc.glwe_words * WORD_BYTES),
             )
+            if self._ftl_emu is not None and ftl_glwe is not None:
+                self._ftl_emu.maybe_sleep(ftl_glwe_ns)
             if self.slot_cmd_id.get(slot) != desc.cmd_id:
                 logging.warning("slot %d cmd_id=%d stale complete (current=%s), skip status update",
                                 slot, desc.cmd_id, self.slot_cmd_id.get(slot))
@@ -777,8 +960,35 @@ class CsdBackend:
                 error_code = golden_mismatch & 0xFFFF_FFFF
             if error_code != 0:
                 status_word = WOP_STATUS_ERROR
+
+            if self._ftl_emu is not None:
+                if ftl_tlwe is not None:
+                    ftl_hits += int(ftl_tlwe.hits)
+                    ftl_misses += int(ftl_tlwe.misses)
+                    ftl_ch_mask |= int(ftl_tlwe.channel_mask)
+                    ftl_tlwe_pages = int(ftl_tlwe.pages)
+                if ftl_glwe is not None:
+                    ftl_hits += int(ftl_glwe.hits)
+                    ftl_misses += int(ftl_glwe.misses)
+                    ftl_ch_mask |= int(ftl_glwe.channel_mask)
+                    ftl_glwe_pages = int(ftl_glwe.pages)
+                logging.info(
+                    "[FTL_EMU][SUMMARY] cmd=%d tlwe_pages=%d glwe_pages=%d hits=%d misses=%d ch_mask=0x%04x "
+                    "tlwe_ns=%d glwe_ns=%d",
+                    int(desc.cmd_id),
+                    int(ftl_tlwe_pages),
+                    int(ftl_glwe_pages),
+                    int(ftl_hits),
+                    int(ftl_misses),
+                    int(ftl_ch_mask & 0xFFFF),
+                    int(ftl_tlwe_ns),
+                    int(ftl_glwe_ns),
+                )
+
+            reserved0 = int(ftl_tlwe_pages) & 0xFFFF
+            reserved1 = (((int(ftl_ch_mask) & 0xFFFF) << 16) | (int(ftl_glwe_pages) & 0xFFFF)) & 0xFFFFFFFF
             status_qwords = [
-                (int(desc.cmd_id) & 0xFFFF) << 48,
+                ((int(desc.cmd_id) & 0xFFFF) << 48) | ((reserved0 & 0xFFFF) << 32) | (reserved1 & 0xFFFFFFFF),
                 ((int(error_code) & 0xFFFF_FFFF) << 32) | (int(status_word) & 0xFFFF_FFFF),
                 int(elapsed_ns) & 0xFFFF_FFFF_FFFF_FFFF,
                 int(time.time() * 1e9) & 0xFFFF_FFFF_FFFF_FFFF,
