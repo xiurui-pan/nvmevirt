@@ -55,7 +55,7 @@ try:
 except Exception:
     KspbsSplitEngine = None  # type: ignore[assignment]
 
-# Optional VP split: GPU biglut-only + backend KeySwitch_lv10 + GPU WoKS.
+# Optional split helpers: backend KeySwitch_lv10 (VP/BE) reuse KSPBS tooling.
 _HAVE_PREKS_LV10 = False
 try:
     from csd_kspbs_split_common import PreksLv10  # type: ignore
@@ -107,6 +107,8 @@ FLAG_BACKEND_SPLIT = 0x08
 FLAG_FUNC_KSPBS_SPLIT = FLAG_BACKEND_SPLIT
 # VP(mode=0): request backend KeySwitch_lv10 split (GPU biglut-only -> backend KS+premod -> GPU WoKS).
 FLAG_VP_KS_ON_BACKEND = FLAG_BACKEND_SPLIT
+# BE(mode=1): request backend KeySwitch_lv10(gpbs) split (GPU bit_extract-only -> backend KS+premod -> GPU WoKS).
+FLAG_BE_KS_ON_BACKEND = FLAG_BACKEND_SPLIT
 # CircuitBootstrap Step4 output is LWE(lvl2): (n_lvl2 + 1) torus64 words.
 CB_STEP4_WORDS = 2049
 
@@ -169,6 +171,7 @@ class CsdBackend:
         self._privks_step4: Optional[PrivksStep4] = None
         self._kspbs_split: Optional[object] = None
         self._vp_preks: Optional[object] = None
+        self._be_preks_gpbs: Optional[object] = None
         self._ftl_emu: Optional[object] = None
 
         self._init_ftl_emu()
@@ -190,6 +193,24 @@ class CsdBackend:
 
         self._vp_preks = PreksLv10(self.keyset, is_gpbs=False)
         return self._vp_preks  # type: ignore[return-value]
+
+    def _get_be_preks_gpbs(self) -> "PreksLv10":
+        if not _HAVE_PREKS_LV10:
+            raise RuntimeError("BE split requested but PreksLv10 import failed (missing numpy?)")
+        if self._be_preks_gpbs is not None:
+            try:
+                if getattr(self._be_preks_gpbs, "keyset_path", None) == self.keyset:
+                    return self._be_preks_gpbs  # type: ignore[return-value]
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._be_preks_gpbs.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._be_preks_gpbs = None
+
+        self._be_preks_gpbs = PreksLv10(self.keyset, is_gpbs=True)
+        return self._be_preks_gpbs  # type: ignore[return-value]
 
     def _run_vp_split_ks_on_backend(self, desc: Descriptor, tlwe_data: bytes) -> Tuple[bytes, int, int, int]:
         """
@@ -262,6 +283,83 @@ class CsdBackend:
             int(desc.mode),
             int(desc.flags),
             int(biglut_ns),
+            int(ks_ns),
+            int(premod_ns),
+            int(woks_res.woks_ns),
+            int(total_ns),
+        )
+        return woks_res.payload, int(total_ns), int(woks_res.error_code), int(woks_res.golden_mismatch)
+
+    def _run_be_split_ks_on_backend(self, desc: Descriptor, tlwe_data: bytes) -> Tuple[bytes, int, int, int]:
+        """
+        BE (mode=1) split prototype:
+          - GPU: bit_extract-only (output lvl1 LWE, 1025 words)
+          - Backend: KeySwitch_lv10 (gpbs, lvl1->lvl0) + preModSwitch (int32)
+          - GPU: WoKS (mode=1, premod_input=1) -> lvl2 LWE/GLWE (2049 words)
+        """
+        if int(desc.mode) != 1:
+            raise RuntimeError(f"BE split expects mode=1, got mode={desc.mode}")
+        if (int(desc.flags) & int(FLAG_BE_KS_ON_BACKEND)) == 0:
+            raise RuntimeError("BE split not requested (missing FLAG_BE_KS_ON_BACKEND)")
+        if (int(desc.flags) & int(FLAG_STEP5_ONLY)) != 0:
+            raise RuntimeError("BE split expects step5_only=0")
+
+        words_lvl1 = 1025
+        words_lvl0 = 501
+
+        start_ns = time.time_ns()
+        gpu_base_flags = int(desc.flags) & (~int(FLAG_BE_KS_ON_BACKEND))
+
+        # 1) GPU bit_extract-only: glwe_words=1025 returns lvl1 LWE payload.
+        bitext_desc = replace(desc, glwe_words=words_lvl1, flags=int(gpu_base_flags))
+        bitext_res = self._run_gpu_service(
+            bitext_desc,
+            tlwe_data,
+            tlwe_word_bytes=WORD_BYTES,
+            glwe_word_bytes=WORD_BYTES,
+        )
+        bitext_ns = int(bitext_res.latency_ns)
+        if len(bitext_res.payload) < words_lvl1 * WORD_BYTES:
+            raise RuntimeError("BE split bit_extract output too short")
+
+        # 2) Backend KeySwitch + premod.
+        ks_start_ns = time.time_ns()
+        preks = self._get_be_preks_gpbs()
+        lvl0_ks = preks.run_batch_bytes(bitext_res.payload, word_bytes=int(WORD_BYTES))
+        ks_ns = time.time_ns() - ks_start_ns
+        if len(lvl0_ks) != words_lvl0 * WORD_BYTES:
+            raise RuntimeError(
+                f"BE split KeySwitch output size mismatch: got={len(lvl0_ks)} expect={words_lvl0 * WORD_BYTES}"
+            )
+
+        premod_start_ns = time.time_ns()
+        premod = self._compute_cb_premod(lvl0_ks, words_lvl0)
+        premod_ns = time.time_ns() - premod_start_ns
+        if len(premod) != words_lvl0 * PREMOD_WORD_BYTES:
+            raise RuntimeError(
+                f"BE split premod size mismatch: got={len(premod)} expect={words_lvl0 * PREMOD_WORD_BYTES}"
+            )
+
+        # 3) GPU WoKS: mode=1 with tlwe_words=501 routes to CB/BE/VP common WoKS path (premod_input=1).
+        woks_desc = replace(
+            desc,
+            tlwe_words=words_lvl0,
+            flags=int(gpu_base_flags) | int(FLAG_PREMOD_INPUT),
+        )
+        woks_res = self._run_gpu_service(
+            woks_desc,
+            premod,
+            tlwe_word_bytes=PREMOD_WORD_BYTES,
+            glwe_word_bytes=WORD_BYTES,
+        )
+
+        total_ns = int(time.time_ns() - start_ns)
+        logging.info(
+            "metrics cmd=%d mode=%d flags=0x%02x be_split=1 bitext_ns=%d ks_ns=%d premod_ns=%d woks_ns=%d gpu_total_ns=%d",
+            int(desc.cmd_id),
+            int(desc.mode),
+            int(desc.flags),
+            int(bitext_ns),
             int(ks_ns),
             int(premod_ns),
             int(woks_res.woks_ns),
@@ -981,6 +1079,10 @@ class CsdBackend:
                     )
                 elif desc.mode == 0 and (desc.flags & FLAG_VP_KS_ON_BACKEND) != 0:
                     glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_vp_split_ks_on_backend(
+                        desc, tlwe_data
+                    )
+                elif desc.mode == 1 and (desc.flags & FLAG_BE_KS_ON_BACKEND) != 0:
+                    glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_be_split_ks_on_backend(
                         desc, tlwe_data
                     )
                 elif desc.mode == 2 and (desc.flags & FLAG_STEP4_ONLY) != 0:
