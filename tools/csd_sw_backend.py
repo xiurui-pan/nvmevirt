@@ -55,6 +55,15 @@ try:
 except Exception:
     KspbsSplitEngine = None  # type: ignore[assignment]
 
+# Optional VP split: GPU biglut-only + backend KeySwitch_lv10 + GPU WoKS.
+_HAVE_PREKS_LV10 = False
+try:
+    from csd_kspbs_split_common import PreksLv10  # type: ignore
+
+    _HAVE_PREKS_LV10 = True
+except Exception:
+    PreksLv10 = None  # type: ignore[assignment]
+
 # Optional OpenSSD-like FTL staging model (software, no hardware required).
 _HAVE_FTL_EMU = False
 try:
@@ -155,9 +164,103 @@ class CsdBackend:
         self._prewarmed = False
         self._privks_step4: Optional[PrivksStep4] = None
         self._kspbs_split: Optional[object] = None
+        self._vp_preks: Optional[object] = None
         self._ftl_emu: Optional[object] = None
 
         self._init_ftl_emu()
+
+    def _get_vp_preks(self) -> "PreksLv10":
+        if not _HAVE_PREKS_LV10:
+            raise RuntimeError("VP split requested but PreksLv10 import failed (missing numpy?)")
+        if self._vp_preks is not None:
+            try:
+                if getattr(self._vp_preks, "keyset_path", None) == self.keyset:
+                    return self._vp_preks  # type: ignore[return-value]
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._vp_preks.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._vp_preks = None
+
+        self._vp_preks = PreksLv10(self.keyset, is_gpbs=False)
+        return self._vp_preks  # type: ignore[return-value]
+
+    def _run_vp_split_ks_on_backend(self, desc: Descriptor, tlwe_data: bytes) -> Tuple[bytes, int, int, int]:
+        """
+        VP (mode=0) split prototype:
+          - GPU: biglut-only (output lvl1 LWE, 1025 words)
+          - Backend: KeySwitch_lv10 (lvl1->lvl0) + preModSwitch (int32)
+          - GPU: WoKS (mode=0, premod_input=1) -> lvl2 LWE/GLWE (2049 words)
+        """
+        enable = os.environ.get("CSD_VP_KS_ON_BACKEND", "0").strip() not in ("0", "false", "False", "")
+        if not enable:
+            raise RuntimeError("VP split not enabled")
+        if int(desc.mode) != 0:
+            raise RuntimeError(f"VP split expects mode=0, got mode={desc.mode}")
+
+        words_lvl1 = 1025
+        words_lvl0 = 501
+
+        start_ns = time.time_ns()
+
+        # 1) GPU biglut-only: glwe_words=1025 returns selected lvl1 LWE payload.
+        biglut_desc = replace(desc, glwe_words=words_lvl1)
+        biglut_res = self._run_gpu_service(
+            biglut_desc,
+            tlwe_data,
+            tlwe_word_bytes=WORD_BYTES,
+            glwe_word_bytes=WORD_BYTES,
+        )
+        biglut_ns = int(biglut_res.latency_ns)
+        if len(biglut_res.payload) < words_lvl1 * WORD_BYTES:
+            raise RuntimeError("VP split biglut output too short")
+
+        # 2) Backend KeySwitch + premod.
+        ks_start_ns = time.time_ns()
+        preks = self._get_vp_preks()
+        lvl0_ks = preks.run_batch_bytes(biglut_res.payload, word_bytes=int(WORD_BYTES))
+        ks_ns = time.time_ns() - ks_start_ns
+        if len(lvl0_ks) != words_lvl0 * WORD_BYTES:
+            raise RuntimeError(
+                f"VP split KeySwitch output size mismatch: got={len(lvl0_ks)} expect={words_lvl0 * WORD_BYTES}"
+            )
+
+        premod_start_ns = time.time_ns()
+        premod = self._compute_cb_premod(lvl0_ks, words_lvl0)
+        premod_ns = time.time_ns() - premod_start_ns
+        if len(premod) != words_lvl0 * PREMOD_WORD_BYTES:
+            raise RuntimeError(
+                f"VP split premod size mismatch: got={len(premod)} expect={words_lvl0 * PREMOD_WORD_BYTES}"
+            )
+
+        # 3) GPU WoKS: mode=0 with tlwe_words=501 routes to direct WoKS path (premod_input=1).
+        woks_desc = replace(
+            desc,
+            tlwe_words=words_lvl0,
+            flags=int(desc.flags) | int(FLAG_PREMOD_INPUT),
+        )
+        woks_res = self._run_gpu_service(
+            woks_desc,
+            premod,
+            tlwe_word_bytes=PREMOD_WORD_BYTES,
+            glwe_word_bytes=WORD_BYTES,
+        )
+
+        total_ns = int(time.time_ns() - start_ns)
+        logging.info(
+            "metrics cmd=%d mode=%d flags=0x%02x vp_split=1 biglut_ns=%d ks_ns=%d premod_ns=%d woks_ns=%d gpu_total_ns=%d",
+            int(desc.cmd_id),
+            int(desc.mode),
+            int(desc.flags),
+            int(biglut_ns),
+            int(ks_ns),
+            int(premod_ns),
+            int(woks_res.woks_ns),
+            int(total_ns),
+        )
+        return woks_res.payload, int(total_ns), int(woks_res.error_code), int(woks_res.golden_mismatch)
 
     def _init_ftl_emu(self) -> None:
         enable = os.environ.get("CSD_FTL_EMU", "0").strip() not in ("0", "false", "False", "")
@@ -868,6 +971,15 @@ class CsdBackend:
                         int(desc.tlwe_words * WORD_BYTES),
                         int(desc.glwe_words * WORD_BYTES),
                         int(elapsed_ns),
+                    )
+                elif desc.mode == 0 and os.environ.get("CSD_VP_KS_ON_BACKEND", "0").strip() not in (
+                    "0",
+                    "false",
+                    "False",
+                    "",
+                ):
+                    glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_vp_split_ks_on_backend(
+                        desc, tlwe_data
                     )
                 elif desc.mode == 2 and (desc.flags & FLAG_STEP4_ONLY) != 0:
                     privks_impl = os.environ.get("CSD_PRIVKS_IMPL", "numpy").strip().lower()
