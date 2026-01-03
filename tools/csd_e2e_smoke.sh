@@ -36,6 +36,19 @@ CSD_KEYSET_IN_FLASH=${CSD_KEYSET_IN_FLASH:-0}
 CSD_KEYSET_FLASH_SLBA=${CSD_KEYSET_FLASH_SLBA:-}           # optional fixed slba (512B sectors)
 CSD_KEYSET_FLASH_MARGIN_MB=${CSD_KEYSET_FLASH_MARGIN_MB:-64} # default guard band at end of dev
 CSD_KEYSET_LOOPDEV=""
+# For internal bookkeeping / downstream flash data placement.
+CSD_KEYSET_FLASH_BASE_SLBA=""
+
+# Optional: stage TLWE/GLWE through nvmevirt "flash" (namespace LBA space).
+# This mimics a computational-storage style flow: data lives on flash and is DMA'ed into DRAM staging.
+# Note: this is orthogonal to CSD_KEYSET_IN_FLASH (you can enable one or both).
+CSD_TLWE_IN_FLASH=${CSD_TLWE_IN_FLASH:-0}                 # 1: write TLWE to flash and stage /dev/mem from flash
+CSD_GLWE_OUT_FLASH=${CSD_GLWE_OUT_FLASH:-0}               # 1: write GLWE output back to flash and verify
+CSD_DATA_FLASH_MARGIN_MB=${CSD_DATA_FLASH_MARGIN_MB:-64}  # guard band (when keyset base is unknown)
+CSD_TLWE_FLASH_SLBA=${CSD_TLWE_FLASH_SLBA:-}              # optional fixed slba for TLWE region
+CSD_GLWE_FLASH_SLBA=${CSD_GLWE_FLASH_SLBA:-}              # optional fixed slba for GLWE region
+CSD_TLWE_FLASH_BASE_SLBA=""
+CSD_GLWE_FLASH_BASE_SLBA=""
 
 # Optional: keep session resources across repeated invocations.
 # When enabled, this script tries to reuse:
@@ -134,6 +147,16 @@ if [ -n "$GOLDEN" ] && [ ! -f "$GOLDEN" ]; then
   exit 1
 fi
 
+TLWE_STAGE_BYTES_EFF="${TLWE_STAGE_BYTES:-$((TLWE_WORDS * 8))}"
+TLWE_FLASH_SECTORS=$(( (TLWE_STAGE_BYTES_EFF + 511) / 512 ))
+GLWE_BYTES_EFF=$((GLWE_WORDS * 8))
+GLWE_FLASH_SECTORS=$(( (GLWE_BYTES_EFF + 511) / 512 ))
+
+if [ "$CSD_TLWE_IN_FLASH" = "1" ] && [ "$CSD_USE_PRP" = "1" ]; then
+  echo "[err] CSD_TLWE_IN_FLASH=1 requires CSD_USE_PRP=0 (flash staging uses /dev/mem as DRAM window)" >&2
+  exit 1
+fi
+
 cleanup() {
   # NOTE: use "[c]md" regex trick to avoid pkill matching/killing itself (bash would print "Killed ...").
   sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
@@ -192,6 +215,12 @@ if [ -n "$GOLDEN" ]; then
 fi
 cfg "csd_use_prp" "$CSD_USE_PRP"
 cfg "csd_keyset_in_flash" "$CSD_KEYSET_IN_FLASH"
+cfg "csd_tlwe_in_flash" "$CSD_TLWE_IN_FLASH"
+cfg "csd_glwe_out_flash" "$CSD_GLWE_OUT_FLASH"
+if [ "$CSD_TLWE_IN_FLASH" = "1" ] || [ "$CSD_GLWE_OUT_FLASH" = "1" ]; then
+  cfg "tlwe_stage_bytes" "${TLWE_STAGE_BYTES_EFF} (sectors=${TLWE_FLASH_SECTORS})"
+  cfg "glwe_bytes" "${GLWE_BYTES_EFF} (sectors=${GLWE_FLASH_SECTORS})"
+fi
 cfg "gpu_shared_addr" "$GPU_SHARED_ADDR"
 cfg "csd_privks_impl" "${CSD_PRIVKS_IMPL:-numpy}"
 cfg "backend_log" "$BACKEND_LOG"
@@ -283,32 +312,67 @@ setup_keyset_flash() {
     exit 1
   fi
 
+  CSD_KEYSET_FLASH_BASE_SLBA="$base_slba"
+
   step "1.5/6" "Provision keyset into nvmevirt flash + loopdev"
-  log "  - keyset_host=$keyset_host bytes=$keyset_bytes"
-  log "  - keyset_flash slba=$base_slba (margin_mb=$CSD_KEYSET_FLASH_MARGIN_MB)"
-
-  local tmp_host_hdr
-  local tmp_dev_hdr
-  tmp_host_hdr="$(mktemp)"
-  tmp_dev_hdr="$(mktemp)"
-  # NOTE: Avoid `sudo dd ... of=/tmp/tmp.*` because some systems enable
-  # sticky-dir protections that deny root from truncating user-owned files in /tmp.
-  dd if="$keyset_host" of="$tmp_host_hdr" bs=4096 count=1 status=none
-  sudo dd if="$DEV" bs=4096 skip=$((base_slba / 8)) count=1 status=none >"$tmp_dev_hdr"
-
-  if cmp -s "$tmp_host_hdr" "$tmp_dev_hdr"; then
-    log "  - keyset header already matches on flash; skip programming"
-  else
-    log "  - programming keyset to $DEV (this can take a while)..."
-    # Use 4KB blocks so seek aligns with base_slba/8.
-    sudo dd if="$keyset_host" of="$DEV" bs=4096 seek=$((base_slba / 8)) status=progress
-    sudo sync
-  fi
-  rm -f "$tmp_host_hdr" "$tmp_dev_hdr" >/dev/null 2>&1 || true
+  log "  [KEYSET_FLASH] host=$keyset_host bytes=$keyset_bytes"
+  log "  [KEYSET_FLASH] dev=$DEV slba=$base_slba margin_mb=$CSD_KEYSET_FLASH_MARGIN_MB"
 
   # Align up to 512B: losetup will otherwise truncate the tail and warn.
   local keyset_bytes_aligned
   keyset_bytes_aligned=$(( ((keyset_bytes + 511) / 512) * 512 ))
+
+  local base_blk
+  base_blk=$((base_slba / 8))
+  local mid_blk
+  mid_blk=$(( (keyset_bytes / 2) / 4096 ))
+  local tail_blk
+  tail_blk=0
+  if [ "$keyset_bytes" -ge 4096 ]; then
+    # Sample the last *full* 4KB block to avoid partial-block compare pitfalls.
+    tail_blk=$(( (keyset_bytes / 4096) - 1 ))
+  fi
+
+  # Avoid false positives: regenerating a keyset typically keeps the same header layout.
+  # Compare a few 4KB samples (head/mid/tail) to decide whether flash already contains this keyset.
+  local blocks=()
+  blocks+=(0)
+  if [ "$mid_blk" -ne 0 ]; then
+    blocks+=("$mid_blk")
+  fi
+  if [ "$tail_blk" -ne 0 ] && [ "$tail_blk" -ne "$mid_blk" ]; then
+    blocks+=("$tail_blk")
+  fi
+
+  local match_ok=1
+  for blk in "${blocks[@]}"; do
+    local tmp_host
+    local tmp_dev
+    tmp_host="$(mktemp)"
+    tmp_dev="$(mktemp)"
+    # NOTE: Avoid `sudo dd ... of=/tmp/tmp.*` because some systems enable
+    # sticky-dir protections that deny root from truncating user-owned files in /tmp.
+    dd if="$keyset_host" of="$tmp_host" bs=4096 skip="$blk" count=1 status=none conv=sync
+    # Use direct I/O to avoid Linux page-cache false positives when comparing flash contents.
+    # Fall back to buffered reads if O_DIRECT is unsupported on this system.
+    sudo dd if="$DEV" bs=4096 skip=$((base_blk + blk)) count=1 status=none iflag=direct >"$tmp_dev" || \
+      sudo dd if="$DEV" bs=4096 skip=$((base_blk + blk)) count=1 status=none >"$tmp_dev"
+    if ! cmp -s "$tmp_host" "$tmp_dev"; then
+      match_ok=0
+      rm -f "$tmp_host" "$tmp_dev" >/dev/null 2>&1 || true
+      break
+    fi
+    rm -f "$tmp_host" "$tmp_dev" >/dev/null 2>&1 || true
+  done
+
+  if [ "$match_ok" = "1" ]; then
+    log "  [KEYSET_FLASH] samples match; skip programming"
+  else
+    log "  [KEYSET_FLASH] program keyset -> $DEV (this can take a while)"
+    # Use 4KB blocks so seek aligns with base_slba/8.
+    sudo dd if="$keyset_host" of="$DEV" bs=4096 seek="$base_blk" status=progress
+    sudo sync
+  fi
 
   if [ "$CSD_KEEP_SESSION" = "1" ] && [ -f "$CSD_SESSION_KEYSET_LOOPDEV_FILE" ]; then
     local saved_loop
@@ -328,11 +392,12 @@ setup_keyset_flash() {
            [ "$offset_bytes" = "$((base_slba * 512))" ] && \
            { [ "$sizelimit_bytes" = "0" ] || [ "$sizelimit_bytes" -ge "$keyset_bytes_aligned" ]; }; then
           CSD_KEYSET_LOOPDEV="$saved_loop"
-          log "  - reuse existing keyset loopdev from session: $CSD_KEYSET_LOOPDEV"
+          log "  [SESSION] reuse keyset loopdev: $CSD_KEYSET_LOOPDEV"
           sudo chown "$(id -u):$(id -g)" "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
           sudo chmod 0644 "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
           KEYSET="$CSD_KEYSET_LOOPDEV"
           cfg "keyset(loopdev)" "$KEYSET"
+          log "  [KEYSET_FLASH] keyset(loopdev)=$KEYSET"
           return 0
         fi
       fi
@@ -344,7 +409,7 @@ setup_keyset_flash() {
     echo "[err] failed to create loop device for keyset flash view" >&2
     exit 1
   fi
-  log "  - keyset loopdev=$CSD_KEYSET_LOOPDEV"
+  log "  [KEYSET_FLASH] loopdev=$CSD_KEYSET_LOOPDEV"
   # Allow the current user-mode gpu_runtime_service to read the loopdev.
   sudo chown "$(id -u):$(id -g)" "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
   sudo chmod 0644 "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
@@ -355,7 +420,10 @@ setup_keyset_flash() {
   tmp_loop_hdr="$(mktemp)"
   tmp_host_hdr2="$(mktemp)"
   dd if="$keyset_host" of="$tmp_host_hdr2" bs=4096 count=1 status=none
-  sudo dd if="$KEYSET" bs=4096 count=1 status=none >"$tmp_loop_hdr"
+  # Use direct I/O to avoid page-cache artifacts (loop devices are still block devices).
+  # Fall back to buffered reads if O_DIRECT is unsupported on this system.
+  sudo dd if="$KEYSET" bs=4096 count=1 status=none iflag=direct >"$tmp_loop_hdr" || \
+    sudo dd if="$KEYSET" bs=4096 count=1 status=none >"$tmp_loop_hdr"
   if ! cmp -s "$tmp_host_hdr2" "$tmp_loop_hdr"; then
     echo "[err] keyset loopdev header mismatch (host vs $KEYSET)" >&2
     rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
@@ -363,12 +431,101 @@ setup_keyset_flash() {
   fi
   rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
   cfg "keyset(loopdev)" "$KEYSET"
+  log "  [KEYSET_FLASH] keyset(loopdev)=$KEYSET"
   if [ "$CSD_KEEP_SESSION" = "1" ]; then
     echo "$KEYSET" >"$CSD_SESSION_KEYSET_LOOPDEV_FILE"
   fi
 }
 
+setup_data_flash_regions() {
+  if [ "$CSD_TLWE_IN_FLASH" != "1" ] && [ "$CSD_GLWE_OUT_FLASH" != "1" ]; then
+    return 0
+  fi
+
+  local dev_base
+  dev_base="$(basename "$DEV")"
+  local dev_sectors
+  dev_sectors="$(cat "/sys/block/${dev_base}/size" 2>/dev/null || true)"
+  if [ -z "$dev_sectors" ]; then
+    echo "[err] failed to read /sys/block/${dev_base}/size for dev=$DEV" >&2
+    exit 1
+  fi
+
+  local end_slba
+  if [ -n "${CSD_KEYSET_FLASH_BASE_SLBA:-}" ]; then
+    end_slba="$CSD_KEYSET_FLASH_BASE_SLBA"
+  else
+    local margin_sectors
+    margin_sectors=$(( (CSD_DATA_FLASH_MARGIN_MB * 1024 * 1024) / 512 ))
+    end_slba=$(( dev_sectors - margin_sectors ))
+  fi
+  end_slba=$(( (end_slba / 8) * 8 ))
+  if [ "$end_slba" -le 0 ]; then
+    echo "[err] data flash end_slba invalid: $end_slba (dev_sectors=$dev_sectors)" >&2
+    exit 1
+  fi
+
+  local cursor
+  cursor="$end_slba"
+
+  if [ "$CSD_GLWE_OUT_FLASH" = "1" ]; then
+    local glwe_slba
+    if [ -n "${CSD_GLWE_FLASH_SLBA:-}" ]; then
+      glwe_slba="$CSD_GLWE_FLASH_SLBA"
+    else
+      glwe_slba=$(( cursor - GLWE_FLASH_SECTORS ))
+    fi
+    glwe_slba=$(( (glwe_slba / 8) * 8 ))
+    if [ "$glwe_slba" -le 0 ]; then
+      echo "[err] GLWE flash slba invalid: $glwe_slba" >&2
+      exit 1
+    fi
+    if [ $((glwe_slba + GLWE_FLASH_SECTORS)) -gt "$dev_sectors" ]; then
+      echo "[err] GLWE flash region out of range: slba=$glwe_slba sectors=$GLWE_FLASH_SECTORS dev=$dev_sectors" >&2
+      exit 1
+    fi
+    if [ -n "${CSD_KEYSET_FLASH_BASE_SLBA:-}" ] && \
+       [ $((glwe_slba + GLWE_FLASH_SECTORS)) -gt "$CSD_KEYSET_FLASH_BASE_SLBA" ]; then
+      echo "[err] GLWE flash region overlaps keyset: glwe_slba=$glwe_slba glwe_sectors=$GLWE_FLASH_SECTORS keyset_slba=$CSD_KEYSET_FLASH_BASE_SLBA" >&2
+      exit 1
+    fi
+    CSD_GLWE_FLASH_BASE_SLBA="$glwe_slba"
+    cursor="$glwe_slba"
+    log "  [DATA_FLASH] glwe slba=$CSD_GLWE_FLASH_BASE_SLBA sectors=$GLWE_FLASH_SECTORS bytes=$GLWE_BYTES_EFF"
+  fi
+
+  if [ "$CSD_TLWE_IN_FLASH" = "1" ]; then
+    local tlwe_slba
+    if [ -n "${CSD_TLWE_FLASH_SLBA:-}" ]; then
+      tlwe_slba="$CSD_TLWE_FLASH_SLBA"
+    else
+      tlwe_slba=$(( cursor - TLWE_FLASH_SECTORS ))
+    fi
+    tlwe_slba=$(( (tlwe_slba / 8) * 8 ))
+    if [ "$tlwe_slba" -le 0 ]; then
+      echo "[err] TLWE flash slba invalid: $tlwe_slba" >&2
+      exit 1
+    fi
+    if [ $((tlwe_slba + TLWE_FLASH_SECTORS)) -gt "$dev_sectors" ]; then
+      echo "[err] TLWE flash region out of range: slba=$tlwe_slba sectors=$TLWE_FLASH_SECTORS dev=$dev_sectors" >&2
+      exit 1
+    fi
+    if [ -n "${CSD_KEYSET_FLASH_BASE_SLBA:-}" ] && \
+       [ $((tlwe_slba + TLWE_FLASH_SECTORS)) -gt "$CSD_KEYSET_FLASH_BASE_SLBA" ]; then
+      echo "[err] TLWE flash region overlaps keyset: tlwe_slba=$tlwe_slba tlwe_sectors=$TLWE_FLASH_SECTORS keyset_slba=$CSD_KEYSET_FLASH_BASE_SLBA" >&2
+      exit 1
+    fi
+    if [ -n "${CSD_GLWE_FLASH_BASE_SLBA:-}" ] && [ $((tlwe_slba + TLWE_FLASH_SECTORS)) -gt "$CSD_GLWE_FLASH_BASE_SLBA" ]; then
+      echo "[err] TLWE/GLWE flash regions overlap: tlwe_slba=$tlwe_slba tlwe_sectors=$TLWE_FLASH_SECTORS glwe_slba=$CSD_GLWE_FLASH_BASE_SLBA" >&2
+      exit 1
+    fi
+    CSD_TLWE_FLASH_BASE_SLBA="$tlwe_slba"
+    log "  [DATA_FLASH] tlwe slba=$CSD_TLWE_FLASH_BASE_SLBA sectors=$TLWE_FLASH_SECTORS bytes=$TLWE_STAGE_BYTES_EFF"
+  fi
+}
+
 setup_keyset_flash
+setup_data_flash_regions
 
 if [ "$ENGINE" = "gpu" ]; then
   step "2/6" "Start gpu_runtime_service"
@@ -396,7 +553,7 @@ if [ "$ENGINE" = "gpu" ]; then
     fi
   fi
   if [ "$gpu_reuse" = "1" ]; then
-    log "  - CSD_KEEP_SESSION=1: reuse existing gpu_runtime_service ($GPU_SOCKET)"
+    log "  [SESSION] reuse gpu_runtime_service: $GPU_SOCKET"
   else
     sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
     sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
@@ -502,13 +659,44 @@ step "4/6" "Stage TLWE input"
 if [ "$CSD_USE_PRP" = "1" ]; then
   log "  - staging=prp (skip /dev/mem, kernel stages from PRP1/2)"
 else
-  tlwe_stage_bytes="${TLWE_STAGE_BYTES:-$((TLWE_WORDS*8))}"
-  log "  - staging=/dev/mem (bytes=$tlwe_stage_bytes)"
+  tlwe_stage_bytes="$TLWE_STAGE_BYTES_EFF"
   if [ -n "$MEMMAP_START_DEC" ]; then
     TLWE_STAGE_DEC=$((MEMMAP_START_DEC + 2 * 1024 * 1024))
-    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC" count="$tlwe_stage_bytes" status=none
   else
-    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC_DEFAULT" count="$tlwe_stage_bytes" status=none
+    TLWE_STAGE_DEC="$TLWE_STAGE_DEC_DEFAULT"
+  fi
+
+  if [ "$CSD_TLWE_IN_FLASH" = "1" ]; then
+    if [ -z "${CSD_TLWE_FLASH_BASE_SLBA:-}" ]; then
+      echo "[err] TLWE flash slba not computed (CSD_TLWE_IN_FLASH=1)" >&2
+      exit 1
+    fi
+    tlwe_file_bytes="$(stat -c %s "$TLWE_FILE" 2>/dev/null || true)"
+    if [ -z "$tlwe_file_bytes" ] || [ "$tlwe_file_bytes" -lt "$tlwe_stage_bytes" ]; then
+      echo "[err] TLWE_FILE too short for staging: file_bytes=$tlwe_file_bytes need=$tlwe_stage_bytes file=$TLWE_FILE" >&2
+      exit 1
+    fi
+
+    log "  [DATA_FLASH] program TLWE -> $DEV slba=$CSD_TLWE_FLASH_BASE_SLBA sectors=$TLWE_FLASH_SECTORS bytes=$tlwe_stage_bytes"
+    sudo dd if="$TLWE_FILE" of="$DEV" bs=512 seek="$CSD_TLWE_FLASH_BASE_SLBA" count="$TLWE_FLASH_SECTORS" conv=sync status=none
+    sudo sync
+
+    tmp_tlwe="$(mktemp)"
+    # Avoid `sudo dd ... of=/tmp/tmp.*` because some systems enable sticky-dir protections
+    # that deny root from truncating user-owned files in /tmp.
+    sudo dd if="$DEV" bs=512 skip="$CSD_TLWE_FLASH_BASE_SLBA" count="$TLWE_FLASH_SECTORS" status=none >"$tmp_tlwe"
+    if ! cmp -n "$tlwe_stage_bytes" "$TLWE_FILE" "$tmp_tlwe"; then
+      echo "[err] TLWE flash verify failed (dev=$DEV slba=$CSD_TLWE_FLASH_BASE_SLBA)" >&2
+      rm -f "$tmp_tlwe" >/dev/null 2>&1 || true
+      exit 1
+    fi
+    rm -f "$tmp_tlwe" >/dev/null 2>&1 || true
+
+    log "  [DATA_FLASH] stage TLWE flash->/dev/mem addr=$TLWE_STAGE_DEC bytes=$tlwe_stage_bytes"
+    sudo dd if="$DEV" of=/dev/mem bs=512 skip="$CSD_TLWE_FLASH_BASE_SLBA" seek=$((TLWE_STAGE_DEC / 512)) count="$TLWE_FLASH_SECTORS" status=none
+  else
+    log "  - staging=/dev/mem (bytes=$tlwe_stage_bytes)"
+    sudo dd if="$TLWE_FILE" of=/dev/mem bs=1 seek="$TLWE_STAGE_DEC" count="$tlwe_stage_bytes" status=none
   fi
 fi
 
@@ -550,6 +738,27 @@ if [ -n "$GLWE_ADDR_HEX" ]; then
   sudo dd if=/dev/mem of="$OUT_GLWE" bs=1 skip=$((GLWE_ADDR_HEX)) count=$((GLWE_WORDS*8)) status=none
 else
   sudo dd if=/dev/mem of="$OUT_GLWE" bs=1 skip=$((BOUNCE_BASE_HEX)) count=$((GLWE_WORDS*8)) status=none
+fi
+
+if [ "$CSD_GLWE_OUT_FLASH" = "1" ]; then
+  if [ -z "${CSD_GLWE_FLASH_BASE_SLBA:-}" ]; then
+    echo "[err] GLWE flash slba not computed (CSD_GLWE_OUT_FLASH=1)" >&2
+    exit 1
+  fi
+  log "  [DATA_FLASH] write GLWE -> $DEV slba=$CSD_GLWE_FLASH_BASE_SLBA sectors=$GLWE_FLASH_SECTORS bytes=$GLWE_BYTES_EFF"
+  sudo dd if="$OUT_GLWE" of="$DEV" bs=512 seek="$CSD_GLWE_FLASH_BASE_SLBA" count="$GLWE_FLASH_SECTORS" conv=sync status=none
+  sudo sync
+
+  tmp_glwe="$(mktemp)"
+  # Avoid `sudo dd ... of=/tmp/tmp.*` because some systems enable sticky-dir protections
+  # that deny root from truncating user-owned files in /tmp.
+  sudo dd if="$DEV" bs=512 skip="$CSD_GLWE_FLASH_BASE_SLBA" count="$GLWE_FLASH_SECTORS" status=none >"$tmp_glwe"
+  if ! cmp -n "$GLWE_BYTES_EFF" "$OUT_GLWE" "$tmp_glwe"; then
+    echo "[err] GLWE flash verify failed (dev=$DEV slba=$CSD_GLWE_FLASH_BASE_SLBA)" >&2
+    rm -f "$tmp_glwe" >/dev/null 2>&1 || true
+    exit 1
+  fi
+  rm -f "$tmp_glwe" >/dev/null 2>&1 || true
 fi
 
 if [ -n "$GOLDEN" ]; then
