@@ -100,9 +100,13 @@ FLAG_PREMOD_INPUT = 0x20
 FLAG_FUNC_STAGED = 0x10
 # Backward-compatible alias (older name kept for log/search stability).
 FLAG_FUNC_SPLIT = FLAG_FUNC_STAGED
+# Backend-orchestrated split micro-flows (backend-only trigger; do not forward to GPU).
+# Note: flag meanings are mode-dependent (mode=0 VP split, mode=3 KSPBS split).
+FLAG_BACKEND_SPLIT = 0x08
 # FunctionEval(mode=3): request backend-orchestrated KSPBS micro-flow split (M8).
-# This is a trigger flag carried by nvmevirt descriptor; backend will not forward it to GPU.
-FLAG_FUNC_KSPBS_SPLIT = 0x08
+FLAG_FUNC_KSPBS_SPLIT = FLAG_BACKEND_SPLIT
+# VP(mode=0): request backend KeySwitch_lv10 split (GPU biglut-only -> backend KS+premod -> GPU WoKS).
+FLAG_VP_KS_ON_BACKEND = FLAG_BACKEND_SPLIT
 # CircuitBootstrap Step4 output is LWE(lvl2): (n_lvl2 + 1) torus64 words.
 CB_STEP4_WORDS = 2049
 
@@ -194,19 +198,22 @@ class CsdBackend:
           - Backend: KeySwitch_lv10 (lvl1->lvl0) + preModSwitch (int32)
           - GPU: WoKS (mode=0, premod_input=1) -> lvl2 LWE/GLWE (2049 words)
         """
-        enable = os.environ.get("CSD_VP_KS_ON_BACKEND", "0").strip() not in ("0", "false", "False", "")
-        if not enable:
-            raise RuntimeError("VP split not enabled")
         if int(desc.mode) != 0:
             raise RuntimeError(f"VP split expects mode=0, got mode={desc.mode}")
+        if (int(desc.flags) & int(FLAG_VP_KS_ON_BACKEND)) == 0:
+            raise RuntimeError("VP split not requested (missing FLAG_VP_KS_ON_BACKEND)")
+        if (int(desc.flags) & int(FLAG_STEP5_ONLY)) != 0:
+            raise RuntimeError("VP split expects step5_only=0")
 
         words_lvl1 = 1025
         words_lvl0 = 501
 
         start_ns = time.time_ns()
 
+        gpu_base_flags = int(desc.flags) & (~int(FLAG_VP_KS_ON_BACKEND))
+
         # 1) GPU biglut-only: glwe_words=1025 returns selected lvl1 LWE payload.
-        biglut_desc = replace(desc, glwe_words=words_lvl1)
+        biglut_desc = replace(desc, glwe_words=words_lvl1, flags=int(gpu_base_flags))
         biglut_res = self._run_gpu_service(
             biglut_desc,
             tlwe_data,
@@ -239,7 +246,7 @@ class CsdBackend:
         woks_desc = replace(
             desc,
             tlwe_words=words_lvl0,
-            flags=int(desc.flags) | int(FLAG_PREMOD_INPUT),
+            flags=int(gpu_base_flags) | int(FLAG_PREMOD_INPUT),
         )
         woks_res = self._run_gpu_service(
             woks_desc,
@@ -972,12 +979,7 @@ class CsdBackend:
                         int(desc.glwe_words * WORD_BYTES),
                         int(elapsed_ns),
                     )
-                elif desc.mode == 0 and os.environ.get("CSD_VP_KS_ON_BACKEND", "0").strip() not in (
-                    "0",
-                    "false",
-                    "False",
-                    "",
-                ):
+                elif desc.mode == 0 and (desc.flags & FLAG_VP_KS_ON_BACKEND) != 0:
                     glwe_data, elapsed_ns, error_code, golden_mismatch = self._run_vp_split_ks_on_backend(
                         desc, tlwe_data
                     )

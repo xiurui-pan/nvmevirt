@@ -205,6 +205,7 @@ cfg "dev" "$DEV"
 cfg "nsid" "$NSID"
 cfg "engine" "$ENGINE"
 cfg "mode" "${MODE:-<inherit>}"
+cfg "flags" "${FLAGS:-<inherit>}"
 cfg "tlwe_words" "$TLWE_WORDS"
 cfg "glwe_words" "$GLWE_WORDS"
 cfg "HPU_FPGA_FIN_ROOT" "$HPU_FPGA_FIN_ROOT"
@@ -621,7 +622,6 @@ if [ -n "${CSD_PRIVKS_IMPL:-}" ]; then
   BACKEND_ENV+=(CSD_PRIVKS_IMPL="$CSD_PRIVKS_IMPL")
 fi
 	for v in \
-	  CSD_VP_KS_ON_BACKEND \
 	  CSD_FTL_EMU \
 	  CSD_FTL_PROFILE \
 	  CSD_FTL_PROFILE_NAME \
@@ -705,6 +705,13 @@ step "5/6" "Send vendor opcode 0xC0"
 MODE_VAL=${MODE:-1}
 FLAGS_VAL=${FLAGS:-0}
 EXTRA_VAL=${EXTRA_CYCLES:-0}
+
+# Backward-compatible wrapper: env knob -> descriptor flags (mode=0 only).
+# VP split flag is carried by descriptor.flags; backend triggers off the flag, not env.
+if [ "$MODE_VAL" = "0" ] && [ -n "${CSD_VP_KS_ON_BACKEND:-}" ] && [ "$CSD_VP_KS_ON_BACKEND" != "0" ] && [ "$CSD_VP_KS_ON_BACKEND" != "false" ] && [ "$CSD_VP_KS_ON_BACKEND" != "False" ]; then
+  FLAGS_VAL=$((FLAGS_VAL | 0x08))
+fi
+
 CSD_PRP_IN=0
 if [ "$CSD_USE_PRP" = "1" ]; then
   CSD_PRP_IN=1
