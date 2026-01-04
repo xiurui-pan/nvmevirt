@@ -57,6 +57,9 @@ CSD_GLWE_FLASH_BASE_SLBA=""
 # This reduces repeated multi-GB keyset import costs when driving a regression that invokes
 # csd_e2e_smoke.sh many times with SKIP_RELOAD=1.
 CSD_KEEP_SESSION=${CSD_KEEP_SESSION:-0}
+# Optional: keep the software backend process across invocations (requires CSD_KEEP_SESSION=1).
+# Motivation: reuse Python-side key mmap/caches (PrivKS/KSPBS split) across regression steps.
+CSD_KEEP_BACKEND=${CSD_KEEP_BACKEND:-0}
 
 # gpu_runtime_service (only when ENGINE=gpu)
 GPU_SOCKET=${GPU_SOCKET:-/tmp/wop_gpu_runtime.sock}
@@ -101,6 +104,8 @@ GPU_SOCKET_BASE="$(basename "$GPU_SOCKET")"
 CSD_SESSION_DIR="${CSD_SESSION_DIR:-/tmp/csd_nvmevirt_session_${DEV_BASE}_${GPU_SOCKET_BASE}}"
 CSD_SESSION_KEYSET_LOOPDEV_FILE="${CSD_SESSION_KEYSET_LOOPDEV_FILE:-$CSD_SESSION_DIR/keyset_loopdev}"
 CSD_SESSION_GPU_LOG_FILE="${CSD_SESSION_GPU_LOG_FILE:-$CSD_SESSION_DIR/gpu_service_log}"
+CSD_SESSION_BACKEND_CFG_FILE="${CSD_SESSION_BACKEND_CFG_FILE:-$CSD_SESSION_DIR/backend_cfg}"
+CSD_SESSION_BACKEND_SERVICE_LOG_FILE="${CSD_SESSION_BACKEND_SERVICE_LOG_FILE:-$CSD_SESSION_DIR/backend_service.log}"
 
 if [ ! -f "$KEYSET" ]; then
   echo "[err] keyset not found: $KEYSET" >&2
@@ -159,8 +164,10 @@ fi
 
 cleanup() {
   # NOTE: use "[c]md" regex trick to avoid pkill matching/killing itself (bash would print "Killed ...").
-  sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
-  pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
+  if [ "$CSD_KEEP_SESSION" != "1" ] || [ "${CSD_KEEP_BACKEND:-0}" != "1" ]; then
+    sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
+    pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
+  fi
   if [ "$CSD_KEEP_SESSION" != "1" ]; then
     if [ -n "${GPU_SERVICE_PID:-}" ]; then
       kill "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
@@ -201,6 +208,15 @@ print_backend_excerpt() {
   echo "[err] full log: $log_path" >&2
 }
 
+backend_log_delta() {
+  local log_path="$1"
+  local offset_bytes="$2"
+  if [ -z "$log_path" ] || [ ! -f "$log_path" ]; then
+    return 0
+  fi
+  dd if="$log_path" bs=1 skip="$offset_bytes" status=none 2>/dev/null || true
+}
+
 cfg "dev" "$DEV"
 cfg "nsid" "$NSID"
 cfg "engine" "$ENGINE"
@@ -225,6 +241,8 @@ fi
 cfg "gpu_shared_addr" "$GPU_SHARED_ADDR"
 cfg "csd_privks_impl" "${CSD_PRIVKS_IMPL:-numpy}"
 cfg "backend_log" "$BACKEND_LOG"
+cfg "csd_keep_session" "$CSD_KEEP_SESSION"
+cfg "csd_keep_backend" "$CSD_KEEP_BACKEND"
 if [ "$ENGINE" = "gpu" ]; then
   cfg "gpu_service_bin" "$GPU_SERVICE_BIN"
   cfg "gpu_socket" "$GPU_SOCKET"
@@ -592,12 +610,23 @@ fi
 
 step "3/6" "Start software backend (ENGINE=$ENGINE)"
 mkdir -p "$(dirname "$BACKEND_LOG")" >/dev/null 2>&1 || true
-sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
-sudo rm -f /tmp/wop_host_ctrl.sock >/dev/null 2>&1 || true
-sudo rm -f "$BACKEND_LOG" >/dev/null 2>&1 || true
-: > "$BACKEND_LOG"
+
+BACKEND_SOCKET="/tmp/wop_host_ctrl.sock"
+BACKEND_SERVICE_LOG="$BACKEND_LOG"
+BACKEND_LOG_OFFSET=0
+backend_reuse=0
+
+# Always keep a per-invocation backend log (for downstream parsers/metrics).
+rm -f "$BACKEND_LOG" >/dev/null 2>&1 || true
+: >"$BACKEND_LOG"
+
+if [ "$CSD_KEEP_SESSION" = "1" ] && [ "$CSD_KEEP_BACKEND" = "1" ]; then
+  mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
+  BACKEND_SERVICE_LOG="$CSD_SESSION_BACKEND_SERVICE_LOG_FILE"
+fi
+
 BACKEND_ARGS=(
-  --socket /tmp/wop_host_ctrl.sock
+  --socket "$BACKEND_SOCKET"
   --keyset "$KEYSET"
   --keep-outputs
   --log-level INFO
@@ -642,18 +671,77 @@ fi
     BACKEND_ENV+=("$v=${!v}")
   fi
 done
-sudo env "${BACKEND_ENV[@]}" python3 "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" > "$BACKEND_LOG" 2>&1 &
 
-for _ in $(seq 1 10); do
-  if [ -S /tmp/wop_host_ctrl.sock ]; then
-    break
+backend_cfg_lines=()
+backend_cfg_lines+=("ENGINE=$ENGINE")
+backend_cfg_lines+=("KEYSET=$KEYSET")
+if [ "$ENGINE" = "cpu" ]; then
+  backend_cfg_lines+=("CPU_RUNNER=$CPU_RUNNER")
+else
+  backend_cfg_lines+=("CPU_RUNNER=${CPU_RUNNER:-}")
+  backend_cfg_lines+=("GPU_SOCKET=$GPU_SOCKET")
+  backend_cfg_lines+=("GPU_TIMEOUT=$GPU_TIMEOUT")
+fi
+for v in CSD_PRIVKS_IMPL \
+  CSD_FTL_EMU \
+  CSD_FTL_PROFILE \
+  CSD_FTL_PROFILE_NAME \
+  CSD_FTL_CHANNELS \
+  CSD_FTL_PAGE_WORDS \
+  CSD_FTL_WINDOW_BYTES \
+  CSD_FTL_CYCLE_NS \
+  CSD_FTL_TLWE_BASE_CYCLES \
+  CSD_FTL_TLWE_MISS_PENALTY \
+  CSD_FTL_GLWE_BASE_CYCLES \
+  CSD_FTL_GLWE_MISS_PENALTY \
+  CSD_FTL_HIT_BONUS_CYCLES \
+  CSD_FTL_CONFLICT_CYCLES \
+  CSD_FTL_DELAY \
+  CSD_FTL_DELAY_SCALE \
+; do
+  if [ -n "${!v:-}" ]; then
+    backend_cfg_lines+=("$v=${!v}")
   fi
-  sleep 0.2
 done
-if [ ! -S /tmp/wop_host_ctrl.sock ]; then
-  echo "[3/6][err] backend socket not ready: /tmp/wop_host_ctrl.sock" >&2
-  tail -n 120 "$BACKEND_LOG" || true
-  exit 1
+backend_cfg="$(printf '%s\n' "${backend_cfg_lines[@]}")"
+
+if [ "$CSD_KEEP_SESSION" = "1" ] && [ "$CSD_KEEP_BACKEND" = "1" ]; then
+  saved_cfg="$(cat "$CSD_SESSION_BACKEND_CFG_FILE" 2>/dev/null || true)"
+  if [ "$saved_cfg" = "$backend_cfg" ] && [ -S "$BACKEND_SOCKET" ]; then
+    if pgrep -f "[c]sd_sw_backend.py.*--socket ${BACKEND_SOCKET}" >/dev/null 2>&1; then
+      backend_reuse=1
+    fi
+  fi
+fi
+
+if [ "$backend_reuse" = "1" ]; then
+  log "  [SESSION] reuse csd_sw_backend: $BACKEND_SOCKET"
+else
+  sudo pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
+  pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
+  sudo rm -f "$BACKEND_SOCKET" >/dev/null 2>&1 || true
+
+  mkdir -p "$(dirname "$BACKEND_SERVICE_LOG")" >/dev/null 2>&1 || true
+  rm -f "$BACKEND_SERVICE_LOG" >/dev/null 2>&1 || true
+  : >"$BACKEND_SERVICE_LOG"
+
+  sudo env "${BACKEND_ENV[@]}" python3 "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" >"$BACKEND_SERVICE_LOG" 2>&1 &
+
+  for _ in $(seq 1 10); do
+    if [ -S "$BACKEND_SOCKET" ]; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [ ! -S "$BACKEND_SOCKET" ]; then
+    echo "[3/6][err] backend socket not ready: $BACKEND_SOCKET" >&2
+    tail -n 120 "$BACKEND_SERVICE_LOG" || true
+    exit 1
+  fi
+
+  if [ "$CSD_KEEP_SESSION" = "1" ] && [ "$CSD_KEEP_BACKEND" = "1" ]; then
+    printf '%s' "$backend_cfg" >"$CSD_SESSION_BACKEND_CFG_FILE" || true
+  fi
 fi
 
 step "4/6" "Stage TLWE input"
@@ -706,6 +794,16 @@ MODE_VAL=${MODE:-1}
 FLAGS_VAL=${FLAGS:-0}
 EXTRA_VAL=${EXTRA_CYCLES:-0}
 
+sync_backend_log() {
+  if [ -z "${BACKEND_SERVICE_LOG:-}" ] || [ -z "${BACKEND_LOG_OFFSET:-}" ]; then
+    return 0
+  fi
+  if [ "$BACKEND_SERVICE_LOG" = "$BACKEND_LOG" ]; then
+    return 0
+  fi
+  backend_log_delta "$BACKEND_SERVICE_LOG" "$BACKEND_LOG_OFFSET" >"$BACKEND_LOG" 2>/dev/null || true
+}
+
 # Backward-compatible wrapper: env knob -> descriptor flags (mode=0 only).
 # VP split flag is carried by descriptor.flags; backend triggers off the flag, not env.
 if [ "$MODE_VAL" = "0" ] && [ -n "${CSD_VP_KS_ON_BACKEND:-}" ] && [ "$CSD_VP_KS_ON_BACKEND" != "0" ] && [ "$CSD_VP_KS_ON_BACKEND" != "false" ] && [ "$CSD_VP_KS_ON_BACKEND" != "False" ]; then
@@ -716,6 +814,11 @@ CSD_PRP_IN=0
 if [ "$CSD_USE_PRP" = "1" ]; then
   CSD_PRP_IN=1
 fi
+
+# If BACKEND_SERVICE_LOG is shared across multiple invocations (CSD_KEEP_BACKEND=1),
+# only scan the newly appended portion to avoid matching previous completions.
+BACKEND_LOG_OFFSET="$(stat -c %s "$BACKEND_SERVICE_LOG" 2>/dev/null || echo 0)"
+
 TLWE_WORDS=$TLWE_WORDS GLWE_WORDS=$GLWE_WORDS MODE=$MODE_VAL FLAGS=$FLAGS_VAL EXTRA_CYCLES=$EXTRA_VAL \
   TLWE_FILE="$TLWE_FILE" CSD_PRP_IN="$CSD_PRP_IN" GPU_SHARED_ADDR="$GPU_SHARED_ADDR" BACKEND=none \
   "$SCRIPT_DIR/csd_vendor_test.sh" "$DEV" 2>&1 | sed -u 's/^/  | /'
@@ -723,21 +826,27 @@ TLWE_WORDS=$TLWE_WORDS GLWE_WORDS=$GLWE_WORDS MODE=$MODE_VAL FLAGS=$FLAGS_VAL EX
 echo "[wait] Waiting for backend completion (up to ${BACKEND_WAIT_SEC}s) ..."
 deadline=$((SECONDS + BACKEND_WAIT_SEC))
 while [ $SECONDS -lt $deadline ]; do
-  if grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
+  backend_delta="$(backend_log_delta "$BACKEND_SERVICE_LOG" "$BACKEND_LOG_OFFSET")"
+  if grep -q "engine=${ENGINE} " <<<"$backend_delta" 2>/dev/null; then
     break
   fi
-  if grep -qE "doorbell cmd_id=.* failed:" "$BACKEND_LOG" 2>/dev/null; then
+  if grep -qE "doorbell cmd_id=.* failed:" <<<"$backend_delta" 2>/dev/null; then
     echo "[err] backend reported failure" >&2
+    sync_backend_log
     print_backend_excerpt "$BACKEND_LOG"
     exit 1
   fi
   sleep 1
 done
-if ! grep -q "engine=${ENGINE} " "$BACKEND_LOG" 2>/dev/null; then
+backend_delta="$(backend_log_delta "$BACKEND_SERVICE_LOG" "$BACKEND_LOG_OFFSET")"
+if ! grep -q "engine=${ENGINE} " <<<"$backend_delta" 2>/dev/null; then
   echo "[err] backend did not report completion within ${BACKEND_WAIT_SEC}s" >&2
+  sync_backend_log
   print_backend_excerpt "$BACKEND_LOG"
   exit 1
 fi
+
+sync_backend_log
 
 step "6/6" "Read GLWE from memmap bounce"
 mkdir -p "$(dirname "$OUT_GLWE")" >/dev/null 2>&1 || true
