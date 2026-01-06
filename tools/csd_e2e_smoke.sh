@@ -107,6 +107,70 @@ CSD_SESSION_GPU_LOG_FILE="${CSD_SESSION_GPU_LOG_FILE:-$CSD_SESSION_DIR/gpu_servi
 CSD_SESSION_BACKEND_CFG_FILE="${CSD_SESSION_BACKEND_CFG_FILE:-$CSD_SESSION_DIR/backend_cfg}"
 CSD_SESSION_BACKEND_SERVICE_LOG_FILE="${CSD_SESSION_BACKEND_SERVICE_LOG_FILE:-$CSD_SESSION_DIR/backend_service.log}"
 
+detect_nvmevirt_dev() {
+  # NVMeVirt exposes a fixed model/serial prefix (see admin.c): CSL_Virt_MN_XX / CSL_Virt_SN_XX.
+  local sysdev
+  for sysdev in /sys/block/nvme*n*; do
+    [ -e "$sysdev" ] || continue
+    local name
+    name="$(basename "$sysdev")"
+    local model_path="/sys/block/${name}/device/model"
+    local model=""
+    if [ -f "$model_path" ]; then
+      model="$(cat "$model_path" 2>/dev/null | tr -d ' ' || true)"
+    fi
+    if [[ "$model" == CSL_Virt_MN_* ]] || [[ "$model" == *NVMeVirt* ]]; then
+      echo "/dev/${name}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+recompute_session_paths() {
+  DEV_BASE="$(basename "$DEV")"
+  GPU_SOCKET_BASE="$(basename "$GPU_SOCKET")"
+  CSD_SESSION_DIR="/tmp/csd_nvmevirt_session_${DEV_BASE}_${GPU_SOCKET_BASE}"
+  CSD_SESSION_KEYSET_LOOPDEV_FILE="$CSD_SESSION_DIR/keyset_loopdev"
+  CSD_SESSION_GPU_LOG_FILE="$CSD_SESSION_DIR/gpu_service_log"
+  CSD_SESSION_BACKEND_CFG_FILE="$CSD_SESSION_DIR/backend_cfg"
+  CSD_SESSION_BACKEND_SERVICE_LOG_FILE="$CSD_SESSION_DIR/backend_service.log"
+}
+
+resolve_nvmevirt_dev() {
+  local dev_base
+  dev_base="$(basename "$DEV")"
+  if [ -b "$DEV" ] && [ -r "/sys/block/${dev_base}/size" ]; then
+    return 0
+  fi
+
+  local found=""
+  for _ in $(seq 1 50); do
+    found="$(detect_nvmevirt_dev 2>/dev/null || true)"
+    if [ -n "$found" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [ -z "$found" ]; then
+    echo "[err] DEV not found and cannot auto-detect NVMeVirt device (expected model CSL_Virt_MN_XX)" >&2
+    echo "[err] DEV=$DEV" >&2
+    echo "[err] /dev candidates:" >&2
+    ls -la /dev/nvme*n* 2>/dev/null | tail -n 50 >&2 || true
+    echo "[err] /sys/block candidates:" >&2
+    if command -v rg >/dev/null 2>&1; then
+      ls -la /sys/block 2>/dev/null | rg -n "nvme" >&2 || true
+    else
+      ls -la /sys/block 2>/dev/null | grep -nE "nvme" >&2 || true
+    fi
+    exit 1
+  fi
+
+  echo "[warn] DEV=$DEV not found; auto-detected NVMeVirt dev=$found" >&2
+  DEV="$found"
+  recompute_session_paths
+}
+
 if [ ! -f "$KEYSET" ]; then
   echo "[err] keyset not found: $KEYSET" >&2
   exit 1
@@ -274,6 +338,9 @@ else
   sudo rmmod nvmev >/dev/null 2>&1 || true
   sudo insmod "$KO_PATH" $KO_PARAMS
 fi
+
+resolve_nvmevirt_dev
+cfg "dev(resolved)" "$DEV"
 
 MEMMAP_START_DEC=""
 if [ -r "$SYSFS_BASE/memmap_start" ]; then
