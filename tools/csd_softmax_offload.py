@@ -20,6 +20,7 @@ Notes
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import struct
@@ -61,6 +62,68 @@ class SoftmaxResult:
 def _env_enabled(name: str, default: str = "0") -> bool:
     value = str(os.environ.get(name, default))
     return value not in ("0", "", "false", "False", "no", "No")
+
+
+def _variant_id_from_env() -> int:
+    for key in ("CSD_SOFTMAX_VARIANT_ID", "CSD_FUNC_VARIANT_ID", "WOP_GPU_VARIANT_ID"):
+        raw = str(os.environ.get(key, "")).strip()
+        if not raw:
+            continue
+        try:
+            parsed = int(raw)
+        except Exception:
+            continue
+        if parsed >= 0:
+            return parsed
+    return 0
+
+
+def _resolve_variant_socket(socket_path: str) -> str:
+    variants_json = (
+        os.environ.get("CSD_SOFTMAX_VARIANTS_JSON", "").strip()
+        or os.environ.get("CSD_VARIANTS_JSON", "").strip()
+    )
+    if not variants_json:
+        return socket_path
+    path = Path(variants_json).expanduser()
+    if not path.exists():
+        return socket_path
+    try:
+        obj = json.loads(path.read_text())
+    except Exception:
+        return socket_path
+    records = obj.get("variants", obj) if isinstance(obj, dict) else obj
+    if not isinstance(records, list):
+        return socket_path
+    variant_id = _variant_id_from_env()
+    if variant_id:
+        for rec in records:
+            try:
+                rec_id = int(rec.get("id", -1))
+            except Exception:
+                continue
+            if rec_id == variant_id:
+                socket = str(rec.get("gpu_socket", "")).strip()
+                if socket:
+                    return socket
+    if len(records) == 1:
+        socket = str(records[0].get("gpu_socket", "")).strip()
+        if socket:
+            return socket
+    return socket_path
+
+
+def _func_opt_from_env() -> int:
+    opt = 0
+    if _env_enabled("CSD_SOFTMAX_KSPBS_SPLIT") or _env_enabled(
+        "CSD_DEEPNN_OFFLOAD_SOFTMAX_KSPBS_SPLIT"
+    ):
+        opt |= 0x1
+        if _env_enabled("CSD_SOFTMAX_KSPBS_SPLIT_ALL_STAGES") or _env_enabled(
+            "WOP_GPU_KSPBS_SPLIT_ALL_STAGES"
+        ):
+            opt |= 0x2
+    return opt
 
 
 def _sudo_ticket_ready() -> bool:
@@ -105,6 +168,9 @@ def _softmax_fp64_staged_ipc_only(
     op_clear = 8
 
     metrics: List[GpuServiceResult] = []
+    func_opt = _func_opt_from_env()
+
+    variant_id = _variant_id_from_env()
 
     def submit(desc: Descriptor, tlwe_data: bytes, tlwe_words: int, glwe_words: int) -> GpuServiceResult:
         res = run_gpu_service(
@@ -122,10 +188,11 @@ def _softmax_fp64_staged_ipc_only(
         init_desc = Descriptor(
             cmd_id=(cmd_base + 0) & 0xFFFF,
             mode=3,
-            flags=_fe_flags(op_init),
+            flags=_fe_flags(op_init) | func_opt,
             tlwe_words=n,
             glwe_words=0,
             status_addr=session_id,
+            variant_id=variant_id,
         )
         submit(init_desc, payload, tlwe_words=n, glwe_words=0)
 
@@ -133,20 +200,22 @@ def _softmax_fp64_staged_ipc_only(
             stage_desc = Descriptor(
                 cmd_id=(cmd_base + step) & 0xFFFF,
                 mode=3,
-                flags=_fe_flags(op),
+                flags=_fe_flags(op) | func_opt,
                 tlwe_words=0,
                 glwe_words=0,
                 status_addr=session_id,
+                variant_id=variant_id,
             )
             submit(stage_desc, b"", tlwe_words=0, glwe_words=0)
 
         export_desc = Descriptor(
             cmd_id=(cmd_base + 7) & 0xFFFF,
             mode=3,
-            flags=_fe_flags(op_export),
+            flags=_fe_flags(op_export) | func_opt,
             tlwe_words=0,
             glwe_words=n,
             status_addr=session_id,
+            variant_id=variant_id,
         )
         out = submit(export_desc, b"", tlwe_words=0, glwe_words=n).payload[: n * 8]
         return SoftmaxResult(values=_unpack_fp64(out, n), metrics=metrics)
@@ -155,10 +224,11 @@ def _softmax_fp64_staged_ipc_only(
             clear_desc = Descriptor(
                 cmd_id=(cmd_base + 8) & 0xFFFF,
                 mode=3,
-                flags=_fe_flags(op_clear),
+                flags=_fe_flags(op_clear) | func_opt,
                 tlwe_words=0,
                 glwe_words=0,
                 status_addr=session_id,
+                variant_id=variant_id,
             )
             submit(clear_desc, b"", tlwe_words=0, glwe_words=0)
         except Exception:
@@ -174,7 +244,7 @@ def _softmax_fp64_staged_nvmevirt(
     out_dir: str | None = None,
 ) -> SoftmaxResult:
     """
-    Run staged softmax via nvmevirt e2e (vendor opcode 0xC0, mode=3, flags=0x10).
+    Run staged softmax via nvmevirt e2e (vendor opcode 0xC0, mode=3, flags=0x10 or 0x18).
 
     Artifacts
       - OUT_DIR/backend.log (host backend evidence: func_stage/metrics)
@@ -187,11 +257,19 @@ def _softmax_fp64_staged_nvmevirt(
     if n <= 0:
         raise ValueError("softmax expects non-empty values")
 
+    allow_prompt = _env_enabled("CSD_SOFTMAX_ALLOW_SUDO_PROMPT") or _env_enabled(
+        "CSD_DEEPNN_ALLOW_SUDO_PROMPT"
+    )
     if not _sudo_ticket_ready():
-        raise RuntimeError(
-            "nvmevirt offload requires sudo without prompt.\n"
-            "Hint: run 'sudo -v' in a terminal before starting the macrobenchmark."
-        )
+        if allow_prompt:
+            # Best-effort: ask for sudo once, then re-check.
+            subprocess.run(["sudo", "-v"], check=True)
+        if not _sudo_ticket_ready():
+            raise RuntimeError(
+                "nvmevirt offload requires sudo without prompt.\n"
+                "Hint: run 'sudo -v' in a terminal before starting the macrobenchmark, "
+                "or set CSD_SOFTMAX_ALLOW_SUDO_PROMPT=1 to allow interactive sudo."
+            )
 
     # Prefer caller-provided OUT_DIR (macrobenchmark wrapper exports it).
     base = out_dir or os.environ.get("OUT_DIR", "")
@@ -247,11 +325,15 @@ def _softmax_fp64_staged_nvmevirt(
             )
 
     timeout_int_s = max(1, int(float(timeout_s)))
+    func_opt = _func_opt_from_env()
+    flags = int(env.get("FLAGS", "0x10"), 0)
+    if func_opt & 0x1:
+        flags |= 0x08
     env.update(
         {
             "ENGINE": "gpu",
             "MODE": "3",
-            "FLAGS": "0x10",
+            "FLAGS": f"0x{flags:02x}",
             "TLWE_WORDS": str(n),
             "GLWE_WORDS": str(n),
             "TLWE_FILE": str(tlwe_file),
@@ -304,6 +386,7 @@ def softmax_fp64_staged_ipc(
         backend_eff = str(os.environ.get("CSD_SOFTMAX_OFFLOAD_BACKEND", backend_eff)).strip().lower()
 
     if backend_eff in ("ipc", "socket", "direct"):
+        socket_path = _resolve_variant_socket(socket_path)
         return _softmax_fp64_staged_ipc_only(values=values, socket_path=socket_path, timeout_s=timeout_s)
     if backend_eff in ("nvmevirt", "e2e", "0xc0"):
         return _softmax_fp64_staged_nvmevirt(

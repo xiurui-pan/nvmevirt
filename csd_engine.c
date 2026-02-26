@@ -25,13 +25,15 @@
 #define CSD_MODE_CB               2u
 #define CSD_MODE_FUNC             3u
 
+#define FLAG_FUNC_CONCRETE        0x04u
+
 #define CSD_PREKS_LEN_VP_DEFAULT  20500u
 #define CSD_PREKS_LEN_BE_DEFAULT  1025u
 #define CSD_PREKS_LEN_STEP5       513u
 #define CSD_PREKS_MAX_WORDS       CSD_PREKS_LEN_VP_DEFAULT
 #define CSD_RESULT_LEN_DEFAULT    2049u
-/* Allow larger outputs for PBS primitives / debug; default stays small for legacy scripts. */
-#define CSD_RESULT_LEN_MAX        CSD_PREKS_LEN_VP_DEFAULT
+/* Allow large FunctionEval/Concrete outputs; bounded by 16-bit word count. */
+#define CSD_RESULT_LEN_MAX        65535u
 
 #define CSD_FLUSH_CYCLES          256u
 #define CSD_CYCLE_NS              5ULL    /* assume ~200 MHz fabric */
@@ -483,82 +485,103 @@ static void csd_worker(struct work_struct *work)
 		u64 desc_qwords[4] = {0};
 		u64 status_q[4] = {0};
 		u32 base_cmd;
+		u32 cdw12;
 		int rc;
-			size_t bounce_sz = CSD_RESULT_LEN_MAX * sizeof(u64);
-			bool can_use_prp2_memmap = false;
-			bool can_use_slot_memmap = false;
-			phys_addr_t phys;
-			u64 prp2 = le64_to_cpu(job->cmd.common.prp2);
-			u64 prp1 = le64_to_cpu(job->cmd.common.prp1);
-			u64 prp1_orig = prp1;
-			u64 prp2_orig = prp2;
-			/*
-			 * If host didn't provide PRP1 (io-passthru with data_len=0),
-			 * fallback to a safe staging buffer inside the memmap *storage*
-			 * window. Do NOT use memmap_start directly: it overlaps NVMe BAR,
+		size_t bounce_sz;
+		bool can_use_prp2_memmap = false;
+		bool can_use_slot_memmap = false;
+		phys_addr_t phys;
+		phys_addr_t stripe_base;
+		phys_addr_t stripe_end;
+		u64 prp2;
+		u64 prp1;
+		u64 prp1_orig;
+		u64 prp2_orig;
+		phys_addr_t tlwe_default;
+		size_t tlwe_bytes;
+		size_t tlwe_stage_bytes;
+
+		cdw12 = le32_to_cpu(job->cmd.common.cdw10[2]);
+		bounce_sz = CSD_RESULT_LEN_MAX * sizeof(u64);
+		prp2 = le64_to_cpu(job->cmd.common.prp2);
+		prp1 = le64_to_cpu(job->cmd.common.prp1);
+		prp1_orig = prp1;
+		prp2_orig = prp2;
+		/*
+		 * If host didn't provide PRP1 (io-passthru with data_len=0),
+		 * fallback to a safe staging buffer inside the memmap *storage*
+		 * window. Do NOT use memmap_start directly: it overlaps NVMe BAR,
 		 * doorbells, and MSI-X tables, and would corrupt admin queues.
 		 *
-			 * We pick storage_start + 1MB (i.e. memmap_start + 2MB) so it
-			 * won't overlap per-slot bounce stripes (placed after this region).
-			 */
-			phys_addr_t tlwe_default = dev->config.storage_start + MB(1);
-			size_t tlwe_bytes = (size_t)tlwe_words * sizeof(u64);
-
-			/*
-			 * Use PRP1 fallback only when the staging address is within the
-			 * reserved memmap storage window.
-			 */
-			if (!prp1 && dev->config.storage_start &&
-			    (tlwe_default + (phys_addr_t)tlwe_bytes <=
-			     dev->config.storage_start + dev->config.storage_size)) {
-				job->cmd.common.prp1 = cpu_to_le64(tlwe_default);
-				NVMEV_INFO("CSD host_ctrl: PRP1 missing, fallback TLWE addr=0x%llx (%zuB)\n",
-					   (unsigned long long)tlwe_default, tlwe_bytes);
-			} else if (prp1 && dev->config.storage_start &&
-				   (tlwe_default + (phys_addr_t)tlwe_bytes <=
-				    dev->config.storage_start + dev->config.storage_size)) {
-				/*
-				 * PRP1 may point to non-contiguous host pages. The backend expects
-				 * a contiguous physical TLWE buffer address, so we stage the TLWE
-				 * payload into the reserved memmap storage window and override PRP1
-				 * in the descriptor.
-				 *
-				 * IMPORTANT: do this before NVMe completion, while the host PRPs are
-				 * still valid/pinned by the core nvme driver.
-				 */
-				void *stage = memremap(tlwe_default, tlwe_bytes, MEMREMAP_WB);
-
-				if (!stage) {
-					NVMEV_ERROR("CSD host_ctrl tlwe stage memremap failed addr=0x%llx sz=%zu\n",
-						    (unsigned long long)tlwe_default, tlwe_bytes);
-					goto complete;
-				}
-
-				rc = csd_copy_from_prps(stage, tlwe_bytes, prp1_orig, prp2_orig);
-				memunmap(stage);
-
-				if (rc) {
-					NVMEV_ERROR("CSD host_ctrl tlwe stage copy failed rc=%d prp1=0x%llx prp2=0x%llx\n",
-						    rc, (unsigned long long)prp1_orig,
-						    (unsigned long long)prp2_orig);
-					goto complete;
-				}
-
-				job->cmd.common.prp1 = cpu_to_le64(tlwe_default);
-				NVMEV_INFO("CSD host_ctrl: staged TLWE to memmap addr=0x%llx (%zuB)\n",
-					   (unsigned long long)tlwe_default, tlwe_bytes);
+		 * We pick storage_start + 1MB (i.e. memmap_start + 2MB) so it
+		 * won't overlap per-slot bounce stripes (placed after this region).
+		 */
+		tlwe_default = dev->config.storage_start + MB(1);
+		tlwe_bytes = (size_t)tlwe_words * sizeof(u64);
+		tlwe_stage_bytes = tlwe_bytes;
+		if (mode == CSD_MODE_FUNC && (flags & FLAG_FUNC_CONCRETE) && cdw12 > 0) {
+			if ((size_t)cdw12 > tlwe_stage_bytes) {
+				tlwe_stage_bytes = (size_t)cdw12;
+				NVMEV_INFO("CSD host_ctrl: override tlwe_bytes=%zu via cdw12 (desc_words=%u)\n",
+					   tlwe_stage_bytes, tlwe_words);
 			}
+		}
+
+		/*
+		 * Use PRP1 fallback only when the staging address is within the
+		 * reserved memmap storage window.
+		 */
+		if (!prp1 && dev->config.storage_start &&
+		    (tlwe_default + (phys_addr_t)tlwe_stage_bytes <=
+		     dev->config.storage_start + dev->config.storage_size)) {
+			job->cmd.common.prp1 = cpu_to_le64(tlwe_default);
+			NVMEV_INFO("CSD host_ctrl: PRP1 missing, fallback TLWE addr=0x%llx (%zuB)\n",
+				   (unsigned long long)tlwe_default, tlwe_stage_bytes);
+		} else if (prp1 && dev->config.storage_start &&
+			   (tlwe_default + (phys_addr_t)tlwe_stage_bytes <=
+			    dev->config.storage_start + dev->config.storage_size)) {
+			/*
+			 * PRP1 may point to non-contiguous host pages. The backend expects
+			 * a contiguous physical TLWE buffer address, so we stage the TLWE
+			 * payload into the reserved memmap storage window and override PRP1
+			 * in the descriptor.
+			 *
+			 * IMPORTANT: do this before NVMe completion, while the host PRPs are
+			 * still valid/pinned by the core nvme driver.
+			 */
+			void *stage = memremap(tlwe_default, tlwe_stage_bytes, MEMREMAP_WB);
+
+			if (!stage) {
+				NVMEV_ERROR("CSD host_ctrl tlwe stage memremap failed addr=0x%llx sz=%zu\n",
+					    (unsigned long long)tlwe_default, tlwe_bytes);
+				goto complete;
+			}
+
+			rc = csd_copy_from_prps(stage, tlwe_stage_bytes, prp1_orig, prp2_orig);
+			memunmap(stage);
+
+			if (rc) {
+				NVMEV_ERROR("CSD host_ctrl tlwe stage copy failed rc=%d prp1=0x%llx prp2=0x%llx\n",
+					    rc, (unsigned long long)prp1_orig,
+					    (unsigned long long)prp2_orig);
+				goto complete;
+			}
+
+			job->cmd.common.prp1 = cpu_to_le64(tlwe_default);
+			NVMEV_INFO("CSD host_ctrl: staged TLWE to memmap addr=0x%llx (%zuB)\n",
+				   (unsigned long long)tlwe_default, tlwe_stage_bytes);
+		}
 
 		/* Ensure bounce buffer exists */
 		if (!ctx->bounce_cpu[slot]) {
-				/* Prefer PRP2 if inside reserved memmap */
-				if (prp2 && dev->config.memmap_start && dev->config.memmap_size) {
-					phys_addr_t start = dev->config.memmap_start;
-					phys_addr_t end = start + dev->config.memmap_size;
-					phys_addr_t prp2_end = prp2 + (phys_addr_t)bounce_sz;
-					if (prp2 >= start && prp2_end <= end)
-						can_use_prp2_memmap = true;
-				}
+			/* Prefer PRP2 if inside reserved memmap */
+			if (prp2 && dev->config.memmap_start && dev->config.memmap_size) {
+				phys_addr_t start = dev->config.memmap_start;
+				phys_addr_t end = start + dev->config.memmap_size;
+				phys_addr_t prp2_end = prp2 + (phys_addr_t)bounce_sz;
+				if (prp2 >= start && prp2_end <= end)
+					can_use_prp2_memmap = true;
+			}
 
 			if (can_use_prp2_memmap) {
 				phys = prp2;
@@ -576,8 +599,12 @@ static void csd_worker(struct work_struct *work)
 				 * avoid clobbering NVMe BAR/doorbells that occupy the
 				 * first 1MB of memmap. Each slot gets a dedicated stripe.
 				 */
-				phys_addr_t stripe_base = dev->config.storage_start + MB(2);
-				phys_addr_t stripe_end = stripe_base + (phys_addr_t)(bounce_sz * 16u);
+				stripe_base = dev->config.storage_start + MB(2);
+				if (tlwe_stage_bytes > MB(1)) {
+					stripe_base = dev->config.storage_start + MB(1) + (phys_addr_t)tlwe_stage_bytes;
+					stripe_base = ALIGN(stripe_base, 4096);
+				}
+				stripe_end = stripe_base + (phys_addr_t)(bounce_sz * 16u);
 				if (dev->config.storage_start &&
 				    (stripe_end <= dev->config.storage_start + dev->config.storage_size)) {
 					/*

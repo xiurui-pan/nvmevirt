@@ -29,7 +29,10 @@ from csd_file_utils import fd_size_bytes
 
 
 _MAGIC = b"WOPKEY\x00\x00"
-_HEADER_STRUCT = struct.Struct("<8s" + "I" * 13 + "Q" * 8 + "I" * 11)  # 168 bytes
+_HEADER_FMT_V1 = "<8s" + "I" * 13 + "Q" * 8 + "I" * 11  # 168 bytes
+_HEADER_FMT_V2 = "<8s" + "I" * 14 + "Q" * 8 + "I" * 11  # 172 bytes (adds glwe_dimension)
+_HEADER_PREFIX = struct.Struct("<8sI")
+_HEADER_MAX_SIZE = max(struct.calcsize(_HEADER_FMT_V1), struct.calcsize(_HEADER_FMT_V2))
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,7 @@ class KeysetHeader:
     n_lvl0: int
     n_lvl1: int
     n_lvl2: int
+    glwe_dimension: int
     ell_lvl2: int
     ks_length_lvl21: int
     ks_basebit_lvl21: int
@@ -48,33 +52,61 @@ class KeysetHeader:
 
 def read_keyset_header(path: Path) -> KeysetHeader:
     with path.open("rb") as f:
-        raw = f.read(_HEADER_STRUCT.size)
-    if len(raw) != _HEADER_STRUCT.size:
+        raw = f.read(_HEADER_MAX_SIZE)
+    if len(raw) < _HEADER_PREFIX.size:
         raise RuntimeError(f"keyset header too short: {path} ({len(raw)} bytes)")
-    vals = _HEADER_STRUCT.unpack(raw)
-    magic = vals[0]
+    magic, version = _HEADER_PREFIX.unpack_from(raw)
     if magic != _MAGIC:
         raise RuntimeError(f"keyset magic mismatch: {path} (got={magic!r})")
 
-    u32 = vals[1 : 1 + 13]
-    q64 = vals[1 + 13 : 1 + 13 + 8]
-    counts = vals[1 + 13 + 8 :]
+    if version == 1:
+        fmt = _HEADER_FMT_V1
+    elif version == 2:
+        fmt = _HEADER_FMT_V2
+    else:
+        raise RuntimeError(f"unsupported keyset version: {version}")
+    header_size = struct.calcsize(fmt)
+    if len(raw) < header_size:
+        raise RuntimeError(f"keyset header too short: {path} ({len(raw)} bytes, need {header_size})")
+    vals = struct.unpack_from(fmt, raw)
 
-    (
-        version,
-        flags,
-        n_lvl0,
-        n_lvl1,
-        n_lvl2,
-        ell_lvl2,
-        ks_length_lvl21,
-        ks_basebit_lvl21,
-        _kslength_lvl10,
-        _ksbasebit_lvl10,
-        _kslength_lvl10_gpbs,
-        _ksbasebit_lvl10_gpbs,
-        _reserved32,
-    ) = u32
+    u32_count = 12 if version == 1 else 13
+    u32 = vals[2 : 2 + u32_count]
+    q64 = vals[2 + u32_count : 2 + u32_count + 8]
+    counts = vals[2 + u32_count + 8 :]
+
+    if version == 1:
+        (
+            flags,
+            n_lvl0,
+            n_lvl1,
+            n_lvl2,
+            ell_lvl2,
+            ks_length_lvl21,
+            ks_basebit_lvl21,
+            _kslength_lvl10,
+            _ksbasebit_lvl10,
+            _kslength_lvl10_gpbs,
+            _ksbasebit_lvl10_gpbs,
+            _reserved32,
+        ) = u32
+        glwe_dimension = 1
+    else:
+        (
+            flags,
+            n_lvl0,
+            n_lvl1,
+            n_lvl2,
+            glwe_dimension,
+            ell_lvl2,
+            ks_length_lvl21,
+            ks_basebit_lvl21,
+            _kslength_lvl10,
+            _ksbasebit_lvl10,
+            _kslength_lvl10_gpbs,
+            _ksbasebit_lvl10_gpbs,
+            _reserved32,
+        ) = u32
 
     offset_privks = int(q64[6])
     privks_values = int(counts[4])
@@ -85,6 +117,7 @@ def read_keyset_header(path: Path) -> KeysetHeader:
         n_lvl0=int(n_lvl0),
         n_lvl1=int(n_lvl1),
         n_lvl2=int(n_lvl2),
+        glwe_dimension=int(glwe_dimension),
         ell_lvl2=int(ell_lvl2),
         ks_length_lvl21=int(ks_length_lvl21),
         ks_basebit_lvl21=int(ks_basebit_lvl21),
@@ -101,11 +134,10 @@ class PrivksStep4:
     def __init__(self, keyset_path: Path):
         self.keyset_path = Path(keyset_path).resolve()
         self.header = read_keyset_header(self.keyset_path)
-        if self.header.version != 1:
+        if self.header.version not in (1, 2):
             raise RuntimeError(f"unsupported keyset version: {self.header.version}")
 
-        # Keep consistent with tfhe baseline (K=1).
-        self.k_plus_1 = 2
+        self.k_plus_1 = int(self.header.glwe_dimension) + 1
         self.n_lvl1 = int(self.header.n_lvl1)
         self.n_lvl2 = int(self.header.n_lvl2)
         self.kslen = int(self.header.ks_length_lvl21)

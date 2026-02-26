@@ -33,6 +33,7 @@ class Descriptor:
     tlwe_addr: int = 0
     glwe_addr: int = 0
     status_addr: int = 0
+    variant_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ def run_gpu_service(
         int(desc.flags) & 0xFF,
         int(desc.tlwe_words) & 0xFFFF_FFFF,
         int(desc.glwe_words) & 0xFFFF_FFFF,
-        0,
+        int(desc.variant_id) & 0xFFFF_FFFF,
         int(desc.tlwe_addr) & 0xFFFF_FFFF_FFFF_FFFF,
         int(desc.glwe_addr) & 0xFFFF_FFFF_FFFF_FFFF,
         int(desc.status_addr) & 0xFFFF_FFFF_FFFF_FFFF,
@@ -165,4 +166,3 @@ def run_gpu_service(
         seq_no=int(seq_no),
         outstanding=int(outstanding),
     )
-

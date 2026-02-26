@@ -38,7 +38,10 @@ from csd_file_utils import fd_size_bytes
 from csd_gpu_ipc import Descriptor, GpuServiceResult, run_gpu_service
 
 _MAGIC = b"WOPKEY\x00\x00"
-_HEADER_STRUCT = struct.Struct("<8s" + "I" * 13 + "Q" * 8 + "I" * 11)  # 168 bytes
+_HEADER_FMT_V1 = "<8s" + "I" * 13 + "Q" * 8 + "I" * 11  # 168 bytes
+_HEADER_FMT_V2 = "<8s" + "I" * 14 + "Q" * 8 + "I" * 11  # 172 bytes (adds glwe_dimension)
+_HEADER_PREFIX = struct.Struct("<8sI")
+_HEADER_MAX_SIZE = max(struct.calcsize(_HEADER_FMT_V1), struct.calcsize(_HEADER_FMT_V2))
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class KeysetHeader:
     flags: int
     n_lvl0: int
     n_lvl1: int
+    glwe_dimension: int
     kslength_lvl10: int
     ksbasebit_lvl10: int
     kslength_lvl10_gpbs: int
@@ -61,34 +65,62 @@ class KeysetHeader:
 
 def read_keyset_header(path: Path) -> KeysetHeader:
     with path.open("rb") as f:
-        raw = f.read(_HEADER_STRUCT.size)
-    if len(raw) != _HEADER_STRUCT.size:
+        raw = f.read(_HEADER_MAX_SIZE)
+    if len(raw) < _HEADER_PREFIX.size:
         raise RuntimeError(f"keyset header too short: {path} ({len(raw)} bytes)")
 
-    vals = _HEADER_STRUCT.unpack(raw)
-    magic = vals[0]
+    magic, version = _HEADER_PREFIX.unpack_from(raw)
     if magic != _MAGIC:
         raise RuntimeError(f"keyset magic mismatch: {path} (got={magic!r})")
 
-    u32 = vals[1 : 1 + 13]
-    q64 = vals[1 + 13 : 1 + 13 + 8]
-    counts = vals[1 + 13 + 8 :]
+    if version == 1:
+        fmt = _HEADER_FMT_V1
+    elif version == 2:
+        fmt = _HEADER_FMT_V2
+    else:
+        raise RuntimeError(f"unsupported keyset version: {version}")
+    header_size = struct.calcsize(fmt)
+    if len(raw) < header_size:
+        raise RuntimeError(f"keyset header too short: {path} ({len(raw)} bytes, need {header_size})")
 
-    (
-        version,
-        flags,
-        n_lvl0,
-        n_lvl1,
-        _n_lvl2,
-        _ell_lvl2,
-        _ks_length_lvl21,
-        _ks_basebit_lvl21,
-        kslength_lvl10,
-        ksbasebit_lvl10,
-        kslength_lvl10_gpbs,
-        ksbasebit_lvl10_gpbs,
-        _reserved32,
-    ) = u32
+    vals = struct.unpack_from(fmt, raw)
+    u32_count = 12 if version == 1 else 13
+    u32 = vals[2 : 2 + u32_count]
+    q64 = vals[2 + u32_count : 2 + u32_count + 8]
+    counts = vals[2 + u32_count + 8 :]
+
+    if version == 1:
+        (
+            flags,
+            n_lvl0,
+            n_lvl1,
+            _n_lvl2,
+            _ell_lvl2,
+            _ks_length_lvl21,
+            _ks_basebit_lvl21,
+            kslength_lvl10,
+            ksbasebit_lvl10,
+            kslength_lvl10_gpbs,
+            ksbasebit_lvl10_gpbs,
+            _reserved32,
+        ) = u32
+        glwe_dimension = 1
+    else:
+        (
+            flags,
+            n_lvl0,
+            n_lvl1,
+            _n_lvl2,
+            glwe_dimension,
+            _ell_lvl2,
+            _ks_length_lvl21,
+            _ks_basebit_lvl21,
+            kslength_lvl10,
+            ksbasebit_lvl10,
+            kslength_lvl10_gpbs,
+            ksbasebit_lvl10_gpbs,
+            _reserved32,
+        ) = u32
 
     offset_preks_lvl10 = int(q64[3])
     offset_preks_lvl10_gpbs = int(q64[4])
@@ -102,6 +134,7 @@ def read_keyset_header(path: Path) -> KeysetHeader:
         flags=int(flags),
         n_lvl0=int(n_lvl0),
         n_lvl1=int(n_lvl1),
+        glwe_dimension=int(glwe_dimension),
         kslength_lvl10=int(kslength_lvl10),
         ksbasebit_lvl10=int(ksbasebit_lvl10),
         kslength_lvl10_gpbs=int(kslength_lvl10_gpbs),
@@ -123,7 +156,7 @@ class PreksLv10:
     def __init__(self, keyset_path: Path, *, is_gpbs: bool):
         self.keyset_path = Path(keyset_path).resolve()
         self.header = read_keyset_header(self.keyset_path)
-        if self.header.version != 1:
+        if self.header.version not in (1, 2):
             raise RuntimeError(f"unsupported keyset version: {self.header.version}")
 
         self.n_lvl0 = int(self.header.n_lvl0)

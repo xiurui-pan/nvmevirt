@@ -39,6 +39,32 @@ class FtlEmuConfig:
     delay: bool = False
     delay_scale: float = 1.0
 
+    # Flash/FTL geometry + latency model (OpenSSD-like)
+    flash_page_words: int = 256
+    flash_block_pages: int = 256
+    flash_blocks_per_plane: int = 1024
+    flash_planes_per_lun: int = 2
+    flash_luns_per_ch: int = 8
+
+    flash_read_cycles: int = 6000
+    flash_prog_cycles: int = 12000
+    flash_erase_cycles: int = 30000
+
+    gc_threshold: float = 0.70
+    gc_high_threshold: float = 0.85
+    waf_target: float = 1.20
+
+
+@dataclass
+class FlashStats:
+    host_write_pages: int = 0
+    flash_write_pages: int = 0
+    flash_read_pages: int = 0
+    gc_pages: int = 0
+    gc_blocks: int = 0
+    gc_events: int = 0
+    queue_depth_peak: int = 0
+
 
 @dataclass
 class FtlStageResult:
@@ -49,6 +75,11 @@ class FtlStageResult:
     misses: int
     channel_mask: int
     latency_ns: int
+    flash_latency_ns: int
+    gc_pages: int
+    gc_blocks: int
+    queue_depth: int
+    waf: float
 
 
 class FtlEmu:
@@ -68,6 +99,24 @@ class FtlEmu:
         self.word_bytes = int(word_bytes)
         self.page_bytes = int(cfg.page_words) * int(word_bytes)
         self.window_pages = max(1, int(cfg.window_bytes) // self.page_bytes) if cfg.window_bytes > 0 else 1
+
+        self.flash_page_bytes = int(cfg.flash_page_words) * int(word_bytes)
+        self.flash_block_pages = max(1, int(cfg.flash_block_pages))
+        self.flash_blocks_per_plane = max(1, int(cfg.flash_blocks_per_plane))
+        self.flash_planes_per_lun = max(1, int(cfg.flash_planes_per_lun))
+        self.flash_luns_per_ch = max(1, int(cfg.flash_luns_per_ch))
+        self.flash_total_pages = (
+            int(cfg.channels)
+            * self.flash_luns_per_ch
+            * self.flash_planes_per_lun
+            * self.flash_blocks_per_plane
+            * self.flash_block_pages
+        )
+        self._used_pages = 0
+        self._gc_trigger_pages = int(self.flash_total_pages * float(cfg.gc_threshold))
+        self._gc_release_pages = int(self.flash_total_pages * float(cfg.gc_high_threshold))
+
+        self.stats = FlashStats()
 
         # Per-channel next idle timestamp for serialization.
         now = time.time_ns()
@@ -99,6 +148,43 @@ class FtlEmu:
             cycles = max(0, cycles - int(self.cfg.hit_bonus_cycles))
         return cycles
 
+    def _flash_stage(self, *, kind: str, pages: int, now_ns: int) -> tuple[int, int, int, int]:
+        queue_depth = sum(1 for t in self._ch_next_idle_ns if int(t) > int(now_ns))
+        if queue_depth > self.stats.queue_depth_peak:
+            self.stats.queue_depth_peak = queue_depth
+
+        flash_latency_ns = 0
+        gc_pages = 0
+        gc_blocks = 0
+        if pages <= 0:
+            return flash_latency_ns, gc_pages, gc_blocks, queue_depth
+
+        cycle_ns = int(self.cfg.cycle_ns)
+        if kind == "tlwe":
+            self.stats.flash_read_pages += int(pages)
+            flash_latency_ns += int(pages) * int(self.cfg.flash_read_cycles) * cycle_ns
+        elif kind == "glwe":
+            self.stats.host_write_pages += int(pages)
+            self.stats.flash_write_pages += int(pages)
+            flash_latency_ns += int(pages) * int(self.cfg.flash_prog_cycles) * cycle_ns
+            self._used_pages += int(pages)
+            if self._used_pages > self._gc_trigger_pages:
+                target_used = self._gc_release_pages
+                if target_used <= 0:
+                    target_used = int(self.flash_total_pages * 0.5)
+                excess = max(0, int(self._used_pages) - int(target_used))
+                if excess > 0:
+                    gc_blocks = int(math.ceil(excess / float(self.flash_block_pages)))
+                    gc_pages = int(gc_blocks) * int(self.flash_block_pages)
+                    self._used_pages = max(0, int(self._used_pages) - gc_pages)
+                    self.stats.gc_pages += int(gc_pages)
+                    self.stats.gc_blocks += int(gc_blocks)
+                    self.stats.gc_events += 1
+                    self.stats.flash_write_pages += int(gc_pages)
+                    flash_latency_ns += int(gc_blocks) * int(self.cfg.flash_erase_cycles) * cycle_ns
+
+        return flash_latency_ns, gc_pages, gc_blocks, queue_depth
+
     def stage(self, *, kind: str, phys_addr: int, size_bytes: int) -> FtlStageResult:
         now_ns = time.time_ns()
         if size_bytes <= 0:
@@ -110,6 +196,11 @@ class FtlEmu:
                 misses=0,
                 channel_mask=0,
                 latency_ns=0,
+                flash_latency_ns=0,
+                gc_pages=0,
+                gc_blocks=0,
+                queue_depth=0,
+                waf=1.0,
             )
 
         pages = int(math.ceil(size_bytes / float(self.page_bytes)))
@@ -148,10 +239,19 @@ class FtlEmu:
                 while len(self._cache) > self.window_pages:
                     self._cache.popitem(last=False)
 
-        latency_ns = max(0, int(finish_max - now_ns))
+        flash_latency_ns, gc_pages, gc_blocks, queue_depth = self._flash_stage(
+            kind=kind,
+            pages=pages,
+            now_ns=now_ns,
+        )
+        latency_ns = max(0, int(finish_max - now_ns)) + int(flash_latency_ns)
         self.total_pages += pages
         self.total_hits += hits
         self.total_misses += misses
+
+        waf = 1.0
+        if self.stats.host_write_pages > 0:
+            waf = float(self.stats.flash_write_pages) / float(self.stats.host_write_pages)
 
         return FtlStageResult(
             kind=kind,
@@ -161,6 +261,11 @@ class FtlEmu:
             misses=int(misses),
             channel_mask=int(channel_mask),
             latency_ns=int(latency_ns),
+            flash_latency_ns=int(flash_latency_ns),
+            gc_pages=int(gc_pages),
+            gc_blocks=int(gc_blocks),
+            queue_depth=int(queue_depth),
+            waf=float(waf),
         )
 
     def maybe_sleep(self, latency_ns: int) -> None:
@@ -172,4 +277,3 @@ class FtlEmu:
         if delay_s <= 0:
             return
         time.sleep(delay_s)
-

@@ -15,6 +15,12 @@ else
   exit 1
 fi
 
+CSD_NO_FALLBACK="${CSD_NO_FALLBACK:-0}"
+if [ -f "$HPU_FPGA_FIN_ROOT/scripts/csd_no_fallback.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$HPU_FPGA_FIN_ROOT/scripts/csd_no_fallback.sh"
+fi
+
 DEV=${DEV:-/dev/nvme2n1}
 NSID=${NSID:-1}
 TLWE_WORDS=${TLWE_WORDS:-513}
@@ -24,20 +30,42 @@ OUT_GLWE=${OUT_GLWE:-/tmp/csd_glwe_out.bin}
 GOLDEN=${GOLDEN:-}
 ENGINE=${ENGINE:-cpu}  # cpu|gpu
 KO_PARAMS=${KO_PARAMS:-"memmap_start=128G memmap_size=16G cpus=7,8 host_ctrl_socket_path=/tmp/wop_host_ctrl.sock"}
+NVMEVIRT_PROFILE_NAME="${CSD_NVMEVIRT_PROFILE_NAME:-${NVMEVIRT_PROFILE_NAME:-}}"
+NVMEVIRT_PROFILE_OVERRIDES="${CSD_NVMEVIRT_PROFILE_OVERRIDES:-${NVMEVIRT_PROFILE_OVERRIDES:-}}"
+append_ko_param() {
+  local key="$1"
+  local val="$2"
+  if [ -z "$val" ]; then
+    return 0
+  fi
+  if [[ "$KO_PARAMS" != *"${key}="* ]]; then
+    KO_PARAMS="$KO_PARAMS ${key}=${val}"
+  fi
+}
+append_ko_param "profile_name" "$NVMEVIRT_PROFILE_NAME"
+append_ko_param "profile_overrides" "$NVMEVIRT_PROFILE_OVERRIDES"
 KEYSET=${KEYSET:-$HPU_FPGA_FIN_ROOT/tmp_assets/wop_keyset.bin}
 BACKEND_WAIT_SEC=${BACKEND_WAIT_SEC:-300}
 CSD_USE_PRP=${CSD_USE_PRP:-0} # 1: send TLWE via PRP buffer (skip /dev/mem staging)
 TLWE_STAGE_BYTES=${TLWE_STAGE_BYTES:-} # optional: stage extra tail bytes beyond TLWE_WORDS*8
 GPU_SHARED_ADDR=${GPU_SHARED_ADDR:-0}  # cdw13/cdw14 passthrough (backend-only params)
+CSD_VARIANTS_JSON="${CSD_VARIANTS_JSON:-${CSD_BACKEND_VARIANTS_JSON:-}}"
 
 # Optional: place keyset on nvmevirt "flash" (namespace LBA space) and pass it via a loop device.
 # This is closer to the OpenSSD model (key data lives on flash; firmware loads from flash).
 CSD_KEYSET_IN_FLASH=${CSD_KEYSET_IN_FLASH:-0}
 CSD_KEYSET_FLASH_SLBA=${CSD_KEYSET_FLASH_SLBA:-}           # optional fixed slba (512B sectors)
 CSD_KEYSET_FLASH_MARGIN_MB=${CSD_KEYSET_FLASH_MARGIN_MB:-64} # default guard band at end of dev
+CSD_KEYSET_FLASH_VARIANTS=${CSD_KEYSET_FLASH_VARIANTS:-}  # optional: comma-separated variant ids/names to keep
 CSD_KEYSET_LOOPDEV=""
 # For internal bookkeeping / downstream flash data placement.
 CSD_KEYSET_FLASH_BASE_SLBA=""
+CSD_KEYSET_LOOPDEVS=()
+CSD_KEYSET_FLASH_MAP_FILE=""
+CSD_KEYSET_FLASH_VARIANTS_JSON=""
+KEYSET_FLASH_LOOPDEV_OUT=""
+declare -A KEYSET_FLASH_LOOPDEV_BY_PATH=()
+declare -A KEYSET_FLASH_BASE_SLBA_BY_PATH=()
 
 # Optional: stage TLWE/GLWE through nvmevirt "flash" (namespace LBA space).
 # This mimics a computational-storage style flow: data lives on flash and is DMA'ed into DRAM staging.
@@ -60,6 +88,21 @@ CSD_KEEP_SESSION=${CSD_KEEP_SESSION:-0}
 # Optional: keep the software backend process across invocations (requires CSD_KEEP_SESSION=1).
 # Motivation: reuse Python-side key mmap/caches (PrivKS/KSPBS split) across regression steps.
 CSD_KEEP_BACKEND=${CSD_KEEP_BACKEND:-0}
+# Optional: prewarm backend caches (PrivKS/KSPBS split) on startup.
+CSD_BACKEND_PREWARM=${CSD_BACKEND_PREWARM:-0}
+
+WOP_GPU_FORCE_CPU_WOKS_DEFAULT="${WOP_GPU_FORCE_CPU_WOKS:-1}"
+if [ "$CSD_NO_FALLBACK" = "1" ]; then
+  if ! command -v csd_no_fallback_enabled >/dev/null 2>&1; then
+    echo "[err][no-fallback] missing $HPU_FPGA_FIN_ROOT/scripts/csd_no_fallback.sh; set CSD_NO_FALLBACK=0 to allow" >&2
+    exit 2
+  fi
+  csd_no_fallback_forbid_env CSD_KEEP_SESSION
+  csd_no_fallback_forbid_env CSD_KEEP_BACKEND
+  csd_no_fallback_forbid_env WOP_GPU_FORCE_CPU_WOKS
+  csd_no_fallback_force_fft
+  WOP_GPU_FORCE_CPU_WOKS_DEFAULT=0
+fi
 
 # gpu_runtime_service (only when ENGINE=gpu)
 GPU_SOCKET=${GPU_SOCKET:-/tmp/wop_gpu_runtime.sock}
@@ -74,6 +117,7 @@ if [ -z "$GPU_SERVICE_BIN" ]; then
   fi
 fi
 GPU_SERVICE_PID=""
+GPU_SERVICE_PIDS=()
 
 CPU_RUNNER="${CPU_RUNNER:-}"
 if [ -z "$CPU_RUNNER" ]; then
@@ -82,6 +126,92 @@ if [ -z "$CPU_RUNNER" ]; then
   elif [ -x "$HPU_FPGA_FIN_ROOT/sw/gpu_runtime_service/build/cpu_reference_runner" ]; then
     CPU_RUNNER="$HPU_FPGA_FIN_ROOT/sw/gpu_runtime_service/build/cpu_reference_runner"
   fi
+fi
+
+CSD_VARIANTS_JSON_FILTERED=""
+if [ -n "$CSD_VARIANTS_JSON" ] && [ -f "$CSD_VARIANTS_JSON" ] && [ -n "$CSD_KEYSET_FLASH_VARIANTS" ]; then
+  if [ "$CSD_KEYSET_FLASH_VARIANTS" != "*" ] && [ "$CSD_KEYSET_FLASH_VARIANTS" != "all" ]; then
+    CSD_VARIANTS_JSON_FILTERED="$(mktemp /tmp/csd_variants_flash_filter.XXXXXX.json)"
+    python3 - "$CSD_VARIANTS_JSON" "$CSD_VARIANTS_JSON_FILTERED" "$CSD_KEYSET_FLASH_VARIANTS" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+allow_raw = sys.argv[3]
+
+tokens = [t for t in re.split(r"[,\s]+", allow_raw) if t]
+allow_ids = {int(t) for t in tokens if t.isdigit()}
+allow_names = {t for t in tokens if not t.isdigit()}
+
+obj = json.loads(src.read_text())
+records = obj.get("variants", obj) if isinstance(obj, dict) else obj
+if not isinstance(records, list):
+    raise SystemExit(f"variants_json must be list or dict with 'variants': {src}")
+
+kept = []
+for rec in records:
+    if not isinstance(rec, dict):
+        continue
+    vid = rec.get("id")
+    name = rec.get("name")
+    if (vid in allow_ids) or (name in allow_names):
+        kept.append(rec)
+
+if not kept:
+    raise SystemExit(f"[err] CSD_KEYSET_FLASH_VARIANTS matched no variants in {src}")
+
+if isinstance(obj, dict) and "variants" in obj:
+    obj["variants"] = kept
+    dst.write_text(json.dumps(obj, indent=2))
+else:
+    dst.write_text(json.dumps(kept, indent=2))
+PY
+    CSD_VARIANTS_JSON="$CSD_VARIANTS_JSON_FILTERED"
+  fi
+fi
+
+VARIANT_GPU_SERVICES=()
+if [ -n "$CSD_VARIANTS_JSON" ] && [ -f "$CSD_VARIANTS_JSON" ]; then
+  mapfile -t VARIANT_GPU_SERVICES < <(python3 - "$CSD_VARIANTS_JSON" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+obj = json.loads(path.read_text())
+records = obj.get("variants", obj) if isinstance(obj, dict) else obj
+def_socket = os.environ.get("GPU_SOCKET", "/tmp/wop_gpu_runtime.sock")
+def_bin = os.environ.get("GPU_SERVICE_BIN", "")
+def_timeout = os.environ.get("GPU_TIMEOUT", "120")
+out = []
+for idx, rec in enumerate(records):
+    if not isinstance(rec, dict):
+        continue
+    keyset = rec.get("keyset", "")
+    if not keyset:
+        continue
+    socket = rec.get("gpu_socket") or def_socket
+    binpath = rec.get("gpu_service_bin") or rec.get("gpu_bin") or def_bin
+    timeout = rec.get("gpu_timeout") or def_timeout
+    variant_id = rec.get("id", idx)
+    name = rec.get("name") or Path(str(keyset)).stem
+    if not socket or not binpath:
+        continue
+    out.append((str(socket), str(binpath), str(timeout), str(keyset), str(variant_id), str(name)))
+
+seen = set()
+for socket, binpath, timeout, keyset, variant_id, name in out:
+    key = (socket, binpath, keyset)
+    if key in seen:
+        continue
+    seen.add(key)
+    print(f"{socket}|{binpath}|{timeout}|{keyset}|{variant_id}|{name}")
+PY
+  )
 fi
 KO_PATH="$REPO_ROOT/nvmev.ko"
 MEMMAP_START_HEX=${MEMMAP_START_HEX:-0x2000000000}
@@ -98,11 +228,25 @@ SYSFS_BASE=/sys/module/nvmev/parameters
 TLWE_STAGE_DEC_DEFAULT=$((MEMMAP_START_HEX + 2 * 1024 * 1024))
 MEMMAP_START_DEC=""
 
+# If variants define a GPU socket/bin, pick the first as the default for single-service paths.
+if [ "${#VARIANT_GPU_SERVICES[@]}" -ge 1 ]; then
+  IFS='|' read -r GPU_SOCKET GPU_SERVICE_BIN GPU_TIMEOUT VARIANT_KEYSET0 VARIANT_ID0 VARIANT_NAME0 <<< "${VARIANT_GPU_SERVICES[0]}"
+  if [ "${#VARIANT_GPU_SERVICES[@]}" -eq 1 ]; then
+    if [ -n "${VARIANT_ID0:-}" ] && [ -z "${WOP_GPU_VARIANT_ID:-}" ]; then
+      WOP_GPU_VARIANT_ID="$VARIANT_ID0"
+    fi
+    if [ -n "${VARIANT_NAME0:-}" ] && [ -z "${WOP_GPU_VARIANT_NAME:-}" ]; then
+      WOP_GPU_VARIANT_NAME="$VARIANT_NAME0"
+    fi
+  fi
+fi
+
 # Session state files (only when CSD_KEEP_SESSION=1).
 DEV_BASE="$(basename "$DEV")"
 GPU_SOCKET_BASE="$(basename "$GPU_SOCKET")"
 CSD_SESSION_DIR="${CSD_SESSION_DIR:-/tmp/csd_nvmevirt_session_${DEV_BASE}_${GPU_SOCKET_BASE}}"
 CSD_SESSION_KEYSET_LOOPDEV_FILE="${CSD_SESSION_KEYSET_LOOPDEV_FILE:-$CSD_SESSION_DIR/keyset_loopdev}"
+CSD_SESSION_KEYSET_LOOPDEV_MAP_FILE="${CSD_SESSION_KEYSET_LOOPDEV_MAP_FILE:-$CSD_SESSION_DIR/keyset_loopdev_map}"
 CSD_SESSION_GPU_LOG_FILE="${CSD_SESSION_GPU_LOG_FILE:-$CSD_SESSION_DIR/gpu_service_log}"
 CSD_SESSION_BACKEND_CFG_FILE="${CSD_SESSION_BACKEND_CFG_FILE:-$CSD_SESSION_DIR/backend_cfg}"
 CSD_SESSION_BACKEND_SERVICE_LOG_FILE="${CSD_SESSION_BACKEND_SERVICE_LOG_FILE:-$CSD_SESSION_DIR/backend_service.log}"
@@ -132,9 +276,56 @@ recompute_session_paths() {
   GPU_SOCKET_BASE="$(basename "$GPU_SOCKET")"
   CSD_SESSION_DIR="/tmp/csd_nvmevirt_session_${DEV_BASE}_${GPU_SOCKET_BASE}"
   CSD_SESSION_KEYSET_LOOPDEV_FILE="$CSD_SESSION_DIR/keyset_loopdev"
+  CSD_SESSION_KEYSET_LOOPDEV_MAP_FILE="$CSD_SESSION_DIR/keyset_loopdev_map"
   CSD_SESSION_GPU_LOG_FILE="$CSD_SESSION_DIR/gpu_service_log"
   CSD_SESSION_BACKEND_CFG_FILE="$CSD_SESSION_DIR/backend_cfg"
   CSD_SESSION_BACKEND_SERVICE_LOG_FILE="$CSD_SESSION_DIR/backend_service.log"
+}
+
+abs_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$path"
+  else
+    python3 - "$path" <<'PY'
+import os
+import sys
+print(os.path.realpath(sys.argv[1]))
+PY
+  fi
+}
+
+track_loopdev() {
+  local loopdev="$1"
+  local existing
+  for existing in "${CSD_KEYSET_LOOPDEVS[@]}"; do
+    if [ "$existing" = "$loopdev" ]; then
+      return 0
+    fi
+  done
+  CSD_KEYSET_LOOPDEVS+=("$loopdev")
+}
+
+lookup_keyset_loopdev_map() {
+  local keyset_abs="$1"
+  local map_file="$CSD_SESSION_KEYSET_LOOPDEV_MAP_FILE"
+  if [ ! -f "$map_file" ]; then
+    return 0
+  fi
+  awk -F'|' -v key="$keyset_abs" '$1==key {print $2; exit}' "$map_file" 2>/dev/null || true
+}
+
+update_keyset_loopdev_map() {
+  local keyset_abs="$1"
+  local loopdev="$2"
+  local map_file="$CSD_SESSION_KEYSET_LOOPDEV_MAP_FILE"
+  local tmp_file
+  tmp_file="$(mktemp)"
+  if [ -f "$map_file" ]; then
+    awk -F'|' -v key="$keyset_abs" '$1!=key' "$map_file" >"$tmp_file" 2>/dev/null || true
+  fi
+  printf '%s|%s\n' "$keyset_abs" "$loopdev" >>"$tmp_file"
+  mv "$tmp_file" "$map_file"
 }
 
 resolve_nvmevirt_dev() {
@@ -175,11 +366,30 @@ if [ ! -f "$KEYSET" ]; then
   echo "[err] keyset not found: $KEYSET" >&2
   exit 1
 fi
+if [ -n "$CSD_VARIANTS_JSON" ] && [ "${#VARIANT_GPU_SERVICES[@]}" -gt 0 ]; then
+  for entry in "${VARIANT_GPU_SERVICES[@]}"; do
+    IFS='|' read -r _socket _binpath _timeout v_keyset _v_id _v_name <<< "$entry"
+    if [ ! -f "$v_keyset" ]; then
+      echo "[err] variant keyset not found: $v_keyset" >&2
+      exit 1
+    fi
+  done
+fi
 
 if [ "$ENGINE" = "gpu" ] && [ ! -x "${GPU_SERVICE_BIN:-}" ]; then
   echo "[err] gpu_runtime_service binary not found/executable: ${GPU_SERVICE_BIN:-<empty>}" >&2
   echo "      Fix: build it under $HPU_FPGA_FIN_ROOT/sw/gpu_runtime_service, or set GPU_SERVICE_BIN=..." >&2
   exit 1
+fi
+if [ "$ENGINE" = "gpu" ] && [ "${#VARIANT_GPU_SERVICES[@]}" -gt 0 ]; then
+  for entry in "${VARIANT_GPU_SERVICES[@]}"; do
+    IFS='|' read -r _socket binpath _timeout _keyset _v_id _v_name <<< "$entry"
+    if [ ! -x "$binpath" ]; then
+      echo "[err] gpu_runtime_service binary not found/executable: $binpath" >&2
+      echo "      Fix: build it under $HPU_FPGA_FIN_ROOT/sw/gpu_runtime_service, or update CSD_VARIANTS_JSON." >&2
+      exit 1
+    fi
+  done
 fi
 
 if [ "$ENGINE" = "cpu" ] && [ ! -x "${CPU_RUNNER:-}" ]; then
@@ -233,15 +443,36 @@ cleanup() {
     pkill -f "[c]sd_sw_backend.py" >/dev/null 2>&1 || true
   fi
   if [ "$CSD_KEEP_SESSION" != "1" ]; then
-    if [ -n "${GPU_SERVICE_PID:-}" ]; then
+    if [ "${#GPU_SERVICE_PIDS[@]}" -gt 0 ]; then
+      for pid in "${GPU_SERVICE_PIDS[@]}"; do
+        kill "$pid" >/dev/null 2>&1 || true
+      done
+      sleep 0.2
+      for pid in "${GPU_SERVICE_PIDS[@]}"; do
+        kill -9 "$pid" >/dev/null 2>&1 || true
+      done
+    elif [ -n "${GPU_SERVICE_PID:-}" ]; then
       kill "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
       sleep 0.2
       kill -9 "$GPU_SERVICE_PID" >/dev/null 2>&1 || true
     fi
     # Be brutal: lingering gpu_runtime_service instances will accumulate VRAM and eventually OOM.
-    sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-    pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-    if [ -n "${CSD_KEYSET_LOOPDEV:-}" ]; then
+    if [ "${#VARIANT_GPU_SERVICES[@]}" -gt 0 ]; then
+      for entry in "${VARIANT_GPU_SERVICES[@]}"; do
+        IFS='|' read -r v_socket _rest <<< "$entry"
+        sudo pkill -9 -f "[g]pu_runtime_service.*${v_socket}" >/dev/null 2>&1 || true
+        pkill -9 -f "[g]pu_runtime_service.*${v_socket}" >/dev/null 2>&1 || true
+      done
+    else
+      sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+      pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+    fi
+    if [ "${#CSD_KEYSET_LOOPDEVS[@]}" -gt 0 ]; then
+      for loopdev in "${CSD_KEYSET_LOOPDEVS[@]}"; do
+        sudo losetup -d "$loopdev" >/dev/null 2>&1 || true
+      done
+      CSD_KEYSET_LOOPDEVS=()
+    elif [ -n "${CSD_KEYSET_LOOPDEV:-}" ]; then
       sudo losetup -d "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
       CSD_KEYSET_LOOPDEV=""
     fi
@@ -291,11 +522,17 @@ cfg "glwe_words" "$GLWE_WORDS"
 cfg "HPU_FPGA_FIN_ROOT" "$HPU_FPGA_FIN_ROOT"
 cfg "keyset" "$KEYSET"
 cfg "tlwe_file" "$TLWE_FILE"
+if [ -n "$CSD_VARIANTS_JSON" ]; then
+  cfg "csd_variants_json" "$CSD_VARIANTS_JSON"
+fi
 if [ -n "$GOLDEN" ]; then
   cfg "golden" "$GOLDEN"
 fi
 cfg "csd_use_prp" "$CSD_USE_PRP"
 cfg "csd_keyset_in_flash" "$CSD_KEYSET_IN_FLASH"
+if [ -n "$CSD_KEYSET_FLASH_VARIANTS" ]; then
+  cfg "csd_keyset_flash_variants" "$CSD_KEYSET_FLASH_VARIANTS"
+fi
 cfg "csd_tlwe_in_flash" "$CSD_TLWE_IN_FLASH"
 cfg "csd_glwe_out_flash" "$CSD_GLWE_OUT_FLASH"
 if [ "$CSD_TLWE_IN_FLASH" = "1" ] || [ "$CSD_GLWE_OUT_FLASH" = "1" ]; then
@@ -307,6 +544,7 @@ cfg "csd_privks_impl" "${CSD_PRIVKS_IMPL:-numpy}"
 cfg "backend_log" "$BACKEND_LOG"
 cfg "csd_keep_session" "$CSD_KEEP_SESSION"
 cfg "csd_keep_backend" "$CSD_KEEP_BACKEND"
+cfg "no_fallback" "$CSD_NO_FALLBACK"
 if [ "$ENGINE" = "gpu" ]; then
   cfg "gpu_service_bin" "$GPU_SERVICE_BIN"
   cfg "gpu_socket" "$GPU_SOCKET"
@@ -347,72 +585,32 @@ if [ -r "$SYSFS_BASE/memmap_start" ]; then
   MEMMAP_START_DEC="$(cat "$SYSFS_BASE/memmap_start" 2>/dev/null || true)"
 fi
 
-setup_keyset_flash() {
-  if [ "$CSD_KEYSET_IN_FLASH" != "1" ]; then
-    return 0
-  fi
-  if [ "$CSD_KEEP_SESSION" = "1" ]; then
-    mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
-  fi
-  if [ ! -f "$KEYSET" ]; then
-    echo "[err] CSD_KEYSET_IN_FLASH=1 requires host keyset file (KEYSET): $KEYSET" >&2
-    exit 1
-  fi
-
-  local keyset_host="$KEYSET"
+keyset_flash_prepare_one() {
+  local keyset_host="$1"
+  local base_slba="$2"
+  local keyset_abs
   local keyset_bytes
+  local keyset_bytes_aligned
+  local base_blk
+
+  KEYSET_FLASH_LOOPDEV_OUT=""
+  keyset_abs="$(abs_path "$keyset_host")"
   keyset_bytes="$(stat -c %s "$keyset_host" 2>/dev/null || true)"
   if [ -z "$keyset_bytes" ]; then
     echo "[err] failed to stat keyset file: $keyset_host" >&2
     exit 1
   fi
 
-  local dev_base
-  dev_base="$(basename "$DEV")"
-  local dev_sectors
-  dev_sectors="$(cat "/sys/block/${dev_base}/size" 2>/dev/null || true)"
-  if [ -z "$dev_sectors" ]; then
-    echo "[err] failed to read /sys/block/${dev_base}/size for dev=$DEV" >&2
-    exit 1
-  fi
-
-  local keyset_sectors
-  keyset_sectors=$(( (keyset_bytes + 511) / 512 ))
-  local margin_sectors
-  margin_sectors=$(( (CSD_KEYSET_FLASH_MARGIN_MB * 1024 * 1024) / 512 ))
-
-  local base_slba
-  if [ -n "${CSD_KEYSET_FLASH_SLBA:-}" ]; then
-    base_slba="$CSD_KEYSET_FLASH_SLBA"
-  else
-    base_slba=$(( dev_sectors - keyset_sectors - margin_sectors ))
-  fi
-  # Align to 4KB (8x512B) to keep mmap offsets sane.
-  base_slba=$(( (base_slba / 8) * 8 ))
-  if [ "$base_slba" -le 0 ]; then
-    echo "[err] keyset base_slba invalid: $base_slba (dev_sectors=$dev_sectors keyset_sectors=$keyset_sectors)" >&2
-    exit 1
-  fi
-  if [ $((base_slba + keyset_sectors)) -ge "$dev_sectors" ]; then
-    echo "[err] keyset does not fit: base_slba=$base_slba keyset_sectors=$keyset_sectors dev_sectors=$dev_sectors" >&2
-    exit 1
-  fi
-
-  CSD_KEYSET_FLASH_BASE_SLBA="$base_slba"
-
-  step "1.5/6" "Provision keyset into nvmevirt flash + loopdev"
   log "  [KEYSET_FLASH] host=$keyset_host bytes=$keyset_bytes"
   log "  [KEYSET_FLASH] dev=$DEV slba=$base_slba margin_mb=$CSD_KEYSET_FLASH_MARGIN_MB"
 
   # Align up to 512B: losetup will otherwise truncate the tail and warn.
-  local keyset_bytes_aligned
   keyset_bytes_aligned=$(( ((keyset_bytes + 511) / 512) * 512 ))
-
-  local base_blk
   base_blk=$((base_slba / 8))
+
   local mid_blk
-  mid_blk=$(( (keyset_bytes / 2) / 4096 ))
   local tail_blk
+  mid_blk=$(( (keyset_bytes / 2) / 4096 ))
   tail_blk=0
   if [ "$keyset_bytes" -ge 4096 ]; then
     # Sample the last *full* 4KB block to avoid partial-block compare pitfalls.
@@ -460,46 +658,49 @@ setup_keyset_flash() {
     sudo sync
   fi
 
-  if [ "$CSD_KEEP_SESSION" = "1" ] && [ -f "$CSD_SESSION_KEYSET_LOOPDEV_FILE" ]; then
-    local saved_loop
-    saved_loop="$(cat "$CSD_SESSION_KEYSET_LOOPDEV_FILE" 2>/dev/null || true)"
-    if [ -n "$saved_loop" ] && [ -b "$saved_loop" ]; then
-      local loop_name
-      loop_name="$(basename "$saved_loop")"
-      local loop_sys="/sys/block/${loop_name}/loop"
-      if [ -r "$loop_sys/backing_file" ] && [ -r "$loop_sys/offset" ] && [ -r "$loop_sys/sizelimit" ]; then
-        local backing_file
-        local offset_bytes
-        local sizelimit_bytes
-        backing_file="$(cat "$loop_sys/backing_file" 2>/dev/null || true)"
-        offset_bytes="$(cat "$loop_sys/offset" 2>/dev/null || true)"
-        sizelimit_bytes="$(cat "$loop_sys/sizelimit" 2>/dev/null || true)"
-        if [ -n "$backing_file" ] && [ "$backing_file" = "$DEV" ] && \
-           [ "$offset_bytes" = "$((base_slba * 512))" ] && \
-           { [ "$sizelimit_bytes" = "0" ] || [ "$sizelimit_bytes" -ge "$keyset_bytes_aligned" ]; }; then
-          CSD_KEYSET_LOOPDEV="$saved_loop"
-          log "  [SESSION] reuse keyset loopdev: $CSD_KEYSET_LOOPDEV"
-          sudo chown "$(id -u):$(id -g)" "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
-          sudo chmod 0644 "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
-          KEYSET="$CSD_KEYSET_LOOPDEV"
-          cfg "keyset(loopdev)" "$KEYSET"
-          log "  [KEYSET_FLASH] keyset(loopdev)=$KEYSET"
-          return 0
-        fi
+  local saved_loop=""
+  if [ "$CSD_KEEP_SESSION" = "1" ]; then
+    saved_loop="$(lookup_keyset_loopdev_map "$keyset_abs")"
+    if [ -z "$saved_loop" ] && [ -f "$CSD_SESSION_KEYSET_LOOPDEV_FILE" ]; then
+      saved_loop="$(cat "$CSD_SESSION_KEYSET_LOOPDEV_FILE" 2>/dev/null || true)"
+    fi
+  fi
+
+  if [ -n "$saved_loop" ] && [ -b "$saved_loop" ]; then
+    local loop_name
+    loop_name="$(basename "$saved_loop")"
+    local loop_sys="/sys/block/${loop_name}/loop"
+    if [ -r "$loop_sys/backing_file" ] && [ -r "$loop_sys/offset" ] && [ -r "$loop_sys/sizelimit" ]; then
+      local backing_file
+      local offset_bytes
+      local sizelimit_bytes
+      backing_file="$(cat "$loop_sys/backing_file" 2>/dev/null || true)"
+      offset_bytes="$(cat "$loop_sys/offset" 2>/dev/null || true)"
+      sizelimit_bytes="$(cat "$loop_sys/sizelimit" 2>/dev/null || true)"
+      if [ -n "$backing_file" ] && [ "$backing_file" = "$DEV" ] && \
+         [ "$offset_bytes" = "$((base_slba * 512))" ] && \
+         { [ "$sizelimit_bytes" = "0" ] || [ "$sizelimit_bytes" -ge "$keyset_bytes_aligned" ]; }; then
+        log "  [SESSION] reuse keyset loopdev: $saved_loop"
+        sudo chown "$(id -u):$(id -g)" "$saved_loop" >/dev/null 2>&1 || true
+        sudo chmod 0644 "$saved_loop" >/dev/null 2>&1 || true
+        KEYSET_FLASH_LOOPDEV_OUT="$saved_loop"
+        track_loopdev "$saved_loop"
+        return 0
       fi
     fi
   fi
 
-  CSD_KEYSET_LOOPDEV="$(sudo losetup --find --show --offset $((base_slba * 512)) --sizelimit "$keyset_bytes_aligned" "$DEV")"
-  if [ -z "${CSD_KEYSET_LOOPDEV:-}" ]; then
+  local loopdev
+  loopdev="$(sudo losetup --find --show --offset $((base_slba * 512)) --sizelimit "$keyset_bytes_aligned" "$DEV")"
+  if [ -z "${loopdev:-}" ]; then
     echo "[err] failed to create loop device for keyset flash view" >&2
     exit 1
   fi
-  log "  [KEYSET_FLASH] loopdev=$CSD_KEYSET_LOOPDEV"
+  log "  [KEYSET_FLASH] loopdev=$loopdev"
   # Allow the current user-mode gpu_runtime_service to read the loopdev.
-  sudo chown "$(id -u):$(id -g)" "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
-  sudo chmod 0644 "$CSD_KEYSET_LOOPDEV" >/dev/null 2>&1 || true
-  KEYSET="$CSD_KEYSET_LOOPDEV"
+  sudo chown "$(id -u):$(id -g)" "$loopdev" >/dev/null 2>&1 || true
+  sudo chmod 0644 "$loopdev" >/dev/null 2>&1 || true
+
   # Quick sanity: loopdev must expose the same header as the host keyset file.
   local tmp_loop_hdr
   local tmp_host_hdr2
@@ -508,18 +709,199 @@ setup_keyset_flash() {
   dd if="$keyset_host" of="$tmp_host_hdr2" bs=4096 count=1 status=none
   # Use direct I/O to avoid page-cache artifacts (loop devices are still block devices).
   # Fall back to buffered reads if O_DIRECT is unsupported on this system.
-  sudo dd if="$KEYSET" bs=4096 count=1 status=none iflag=direct >"$tmp_loop_hdr" || \
-    sudo dd if="$KEYSET" bs=4096 count=1 status=none >"$tmp_loop_hdr"
+  sudo dd if="$loopdev" bs=4096 count=1 status=none iflag=direct >"$tmp_loop_hdr" || \
+    sudo dd if="$loopdev" bs=4096 count=1 status=none >"$tmp_loop_hdr"
   if ! cmp -s "$tmp_host_hdr2" "$tmp_loop_hdr"; then
-    echo "[err] keyset loopdev header mismatch (host vs $KEYSET)" >&2
+    echo "[err] keyset loopdev header mismatch (host vs $loopdev)" >&2
     rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
     exit 1
   fi
   rm -f "$tmp_loop_hdr" "$tmp_host_hdr2" >/dev/null 2>&1 || true
-  cfg "keyset(loopdev)" "$KEYSET"
-  log "  [KEYSET_FLASH] keyset(loopdev)=$KEYSET"
+
   if [ "$CSD_KEEP_SESSION" = "1" ]; then
-    echo "$KEYSET" >"$CSD_SESSION_KEYSET_LOOPDEV_FILE"
+    update_keyset_loopdev_map "$keyset_abs" "$loopdev"
+  fi
+  track_loopdev "$loopdev"
+  KEYSET_FLASH_LOOPDEV_OUT="$loopdev"
+}
+
+setup_keyset_flash() {
+  if [ "$CSD_KEYSET_IN_FLASH" != "1" ]; then
+    return 0
+  fi
+  if [ "$CSD_KEEP_SESSION" = "1" ]; then
+    mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
+  fi
+  local keyset_paths=()
+  if [ "${#VARIANT_GPU_SERVICES[@]}" -gt 0 ]; then
+    declare -A keyset_seen_map=()
+    for entry in "${VARIANT_GPU_SERVICES[@]}"; do
+      IFS='|' read -r _socket _binpath _timeout v_keyset _v_id _v_name <<< "$entry"
+      if [ -n "$v_keyset" ] && [ -z "${keyset_seen_map[$v_keyset]+x}" ]; then
+        keyset_paths+=("$v_keyset")
+        keyset_seen_map[$v_keyset]=1
+      fi
+    done
+  else
+    keyset_paths+=("$KEYSET")
+  fi
+  if [ "${#keyset_paths[@]}" -eq 0 ]; then
+    echo "[err] CSD_KEYSET_IN_FLASH=1 requires at least one keyset" >&2
+    exit 1
+  fi
+  for keyset_host in "${keyset_paths[@]}"; do
+    if [ ! -f "$keyset_host" ]; then
+      echo "[err] CSD_KEYSET_IN_FLASH=1 requires host keyset file: $keyset_host" >&2
+      exit 1
+    fi
+  done
+
+  local dev_base
+  dev_base="$(basename "$DEV")"
+  local dev_sectors
+  dev_sectors="$(cat "/sys/block/${dev_base}/size" 2>/dev/null || true)"
+  if [ -z "$dev_sectors" ]; then
+    echo "[err] failed to read /sys/block/${dev_base}/size for dev=$DEV" >&2
+    exit 1
+  fi
+
+  local margin_sectors
+  margin_sectors=$(( (CSD_KEYSET_FLASH_MARGIN_MB * 1024 * 1024) / 512 ))
+
+  local cursor
+  if [ -n "${CSD_KEYSET_FLASH_SLBA:-}" ]; then
+    cursor="$CSD_KEYSET_FLASH_SLBA"
+  else
+    cursor=$(( dev_sectors - margin_sectors ))
+  fi
+  cursor=$(( (cursor / 8) * 8 ))
+
+  local min_base=""
+  local idx=0
+  for keyset_host in "${keyset_paths[@]}"; do
+    local keyset_bytes
+    local keyset_sectors
+    local base_slba
+    keyset_bytes="$(stat -c %s "$keyset_host" 2>/dev/null || true)"
+    if [ -z "$keyset_bytes" ]; then
+      echo "[err] failed to stat keyset file: $keyset_host" >&2
+      exit 1
+    fi
+    keyset_sectors=$(( (keyset_bytes + 511) / 512 ))
+    if [ -n "${CSD_KEYSET_FLASH_SLBA:-}" ] && [ "$idx" -eq 0 ]; then
+      base_slba="$cursor"
+    else
+      base_slba=$(( cursor - keyset_sectors ))
+    fi
+    # Align to 4KB (8x512B) to keep mmap offsets sane.
+    base_slba=$(( (base_slba / 8) * 8 ))
+    if [ "$base_slba" -le 0 ]; then
+      echo "[err] keyset base_slba invalid: $base_slba (dev_sectors=$dev_sectors keyset_sectors=$keyset_sectors)" >&2
+      if [ "${#keyset_paths[@]}" -gt 1 ]; then
+        echo "[err] keyset flash capacity too small for ${#keyset_paths[@]} variants; set CSD_KEYSET_FLASH_VARIANTS to limit." >&2
+      fi
+      exit 1
+    fi
+    if [ $((base_slba + keyset_sectors)) -ge "$dev_sectors" ]; then
+      echo "[err] keyset does not fit: base_slba=$base_slba keyset_sectors=$keyset_sectors dev_sectors=$dev_sectors" >&2
+      exit 1
+    fi
+    local keyset_abs
+    keyset_abs="$(abs_path "$keyset_host")"
+    KEYSET_FLASH_BASE_SLBA_BY_PATH["$keyset_abs"]="$base_slba"
+    if [ -z "$min_base" ] || [ "$base_slba" -lt "$min_base" ]; then
+      min_base="$base_slba"
+    fi
+    cursor="$base_slba"
+    idx=$((idx + 1))
+  done
+
+  CSD_KEYSET_FLASH_BASE_SLBA="$min_base"
+
+  step "1.5/6" "Provision keyset into nvmevirt flash + loopdev"
+  CSD_KEYSET_FLASH_MAP_FILE="$(mktemp)"
+  for keyset_host in "${keyset_paths[@]}"; do
+    local keyset_abs
+    keyset_abs="$(abs_path "$keyset_host")"
+    local base_slba
+    base_slba="${KEYSET_FLASH_BASE_SLBA_BY_PATH[$keyset_abs]:-}"
+    if [ -z "$base_slba" ]; then
+      echo "[err] missing keyset flash base_slba for $keyset_host" >&2
+      exit 1
+    fi
+    keyset_flash_prepare_one "$keyset_host" "$base_slba"
+    if [ -z "${KEYSET_FLASH_LOOPDEV_OUT:-}" ]; then
+      echo "[err] failed to provision keyset loopdev for $keyset_host" >&2
+      exit 1
+    fi
+    KEYSET_FLASH_LOOPDEV_BY_PATH["$keyset_abs"]="$KEYSET_FLASH_LOOPDEV_OUT"
+    printf '%s|%s\n' "$keyset_abs" "$KEYSET_FLASH_LOOPDEV_OUT" >>"$CSD_KEYSET_FLASH_MAP_FILE"
+  done
+
+  local default_keyset_host="$KEYSET"
+  if [ -n "${VARIANT_KEYSET0:-}" ]; then
+    default_keyset_host="$VARIANT_KEYSET0"
+  fi
+  local default_keyset_abs
+  default_keyset_abs="$(abs_path "$default_keyset_host")"
+  if [ -n "${KEYSET_FLASH_LOOPDEV_BY_PATH[$default_keyset_abs]:-}" ]; then
+    KEYSET="${KEYSET_FLASH_LOOPDEV_BY_PATH[$default_keyset_abs]}"
+    CSD_KEYSET_LOOPDEV="$KEYSET"
+    cfg "keyset(loopdev)" "$KEYSET"
+    log "  [KEYSET_FLASH] keyset(loopdev)=$KEYSET"
+    if [ "$CSD_KEEP_SESSION" = "1" ]; then
+      echo "$KEYSET" >"$CSD_SESSION_KEYSET_LOOPDEV_FILE"
+    fi
+  fi
+
+  if [ -n "$CSD_VARIANTS_JSON" ] && [ -f "$CSD_VARIANTS_JSON" ] && [ "${#VARIANT_GPU_SERVICES[@]}" -gt 0 ]; then
+    if [ "$CSD_KEEP_SESSION" = "1" ]; then
+      CSD_KEYSET_FLASH_VARIANTS_JSON="$CSD_SESSION_DIR/variants_keyset_flash.json"
+    else
+      CSD_KEYSET_FLASH_VARIANTS_JSON="$(mktemp /tmp/csd_variants_flash.XXXXXX.json)"
+    fi
+    python3 - "$CSD_VARIANTS_JSON" "$CSD_KEYSET_FLASH_VARIANTS_JSON" "$CSD_KEYSET_FLASH_MAP_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+map_path = Path(sys.argv[3])
+
+mapping = {}
+for line in map_path.read_text().splitlines():
+    if not line.strip():
+        continue
+    host, loopdev = line.split("|", 1)
+    mapping[str(Path(host).expanduser().resolve())] = loopdev
+
+obj = json.loads(src.read_text())
+records = obj.get("variants", obj) if isinstance(obj, dict) else obj
+if not isinstance(records, list):
+    raise SystemExit(f"variants_json must be list or dict with 'variants': {src}")
+
+updated = False
+for rec in records:
+    if not isinstance(rec, dict):
+        continue
+    host = rec.get("keyset", "")
+    if not host:
+        continue
+    host_abs = str(Path(host).expanduser().resolve())
+    loopdev = mapping.get(host_abs)
+    if not loopdev:
+        raise SystemExit(f"keyset flash map missing for {host_abs}")
+    rec["keyset"] = loopdev
+    updated = True
+
+if not updated:
+    raise SystemExit(f"no keyset entries updated for {src}")
+
+dst.write_text(json.dumps(obj, indent=2))
+PY
+    CSD_VARIANTS_JSON="$CSD_KEYSET_FLASH_VARIANTS_JSON"
+    cfg "csd_variants_json_flash" "$CSD_VARIANTS_JSON"
   fi
 }
 
@@ -615,60 +997,133 @@ setup_data_flash_regions
 
 if [ "$ENGINE" = "gpu" ]; then
   step "2/6" "Start gpu_runtime_service"
-  if [ "$CSD_KEEP_SESSION" = "1" ]; then
-    mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
-    if [ -f "$CSD_SESSION_GPU_LOG_FILE" ]; then
-      session_gpu_log="$(cat "$CSD_SESSION_GPU_LOG_FILE" 2>/dev/null || true)"
-      if [ -n "${session_gpu_log:-}" ]; then
-        # Ensure per-invocation log path points to the session log (symlink) for downstream parsers.
-        if [ "$GPU_SERVICE_LOG" != "$session_gpu_log" ]; then
-          ln -sf "$session_gpu_log" "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
+  multi_variant_gpu=0
+  if [ "${#VARIANT_GPU_SERVICES[@]}" -gt 1 ]; then
+    multi_variant_gpu=1
+  fi
+
+  if [ "$multi_variant_gpu" = "1" ]; then
+    mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
+    service_idx=0
+    for entry in "${VARIANT_GPU_SERVICES[@]}"; do
+      IFS='|' read -r v_socket v_bin v_timeout v_keyset v_id v_name <<< "$entry"
+      service_log="$GPU_SERVICE_LOG"
+      if [ "$service_idx" -gt 0 ]; then
+        service_log="${GPU_SERVICE_LOG%.log}_${service_idx}.log"
+      fi
+      sudo rm -f "$v_socket" >/dev/null 2>&1 || true
+      sudo rm -f "$service_log" >/dev/null 2>&1 || true
+      sudo pkill -9 -f "[g]pu_runtime_service.*${v_socket}" >/dev/null 2>&1 || true
+      pkill -9 -f "[g]pu_runtime_service.*${v_socket}" >/dev/null 2>&1 || true
+
+      if [ "$CSD_KEYSET_IN_FLASH" = "1" ]; then
+        v_keyset_abs="$(abs_path "$v_keyset")"
+        key_import="${KEYSET_FLASH_LOOPDEV_BY_PATH[$v_keyset_abs]:-}"
+        if [ -z "$key_import" ]; then
+          echo "[2/6][err] keyset loopdev missing for variant keyset: $v_keyset" >&2
+          exit 1
         fi
-        GPU_SERVICE_LOG="$session_gpu_log"
+      else
+        key_import="$v_keyset"
       fi
-    else
-      echo "$GPU_SERVICE_LOG" >"$CSD_SESSION_GPU_LOG_FILE"
-    fi
-  fi
+      WOP_GPU_KEY_IMPORT="$key_import" \
+      WOP_GPU_KEY_EXPORT="$key_import" \
+      WOP_GPU_VARIANT_NAME="${v_name:-}" \
+      WOP_GPU_VARIANT_ID="${v_id:-}" \
+      WOP_GPU_FORCE_CPU_WOKS="$WOP_GPU_FORCE_CPU_WOKS_DEFAULT" \
+      WOP_GPU_CPU_THREADS="${WOP_GPU_CPU_THREADS:-16}" \
+      "$v_bin" "$v_socket" > "$service_log" 2>&1 &
+      GPU_SERVICE_PIDS+=("$!")
 
-  mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
-  gpu_reuse=0
-  if [ "$CSD_KEEP_SESSION" = "1" ] && [ -S "$GPU_SOCKET" ]; then
-    if pgrep -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1; then
-      gpu_reuse=1
-    fi
-  fi
-  if [ "$gpu_reuse" = "1" ]; then
-    log "  [SESSION] reuse gpu_runtime_service: $GPU_SOCKET"
-  else
-    sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
-    sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
-    sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-    pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
-
-    if [ "$CSD_KEYSET_IN_FLASH" = "1" ]; then
-      export WOP_GPU_KEY_IMPORT="$KEYSET"
-      export WOP_GPU_KEY_EXPORT="$KEYSET"
-    else
-      export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$KEYSET}"
-      export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$KEYSET}"
-    fi
-    export WOP_GPU_FORCE_CPU_WOKS="${WOP_GPU_FORCE_CPU_WOKS:-1}"
-    export WOP_GPU_CPU_THREADS="${WOP_GPU_CPU_THREADS:-16}"
-
-    "$GPU_SERVICE_BIN" "$GPU_SOCKET" > "$GPU_SERVICE_LOG" 2>&1 &
-    GPU_SERVICE_PID=$!
-
-    for _ in $(seq 1 60); do
-      if [ -S "$GPU_SOCKET" ]; then
-        break
+      for _ in $(seq 1 60); do
+        if [ -S "$v_socket" ]; then
+          break
+        fi
+        sleep 1
+      done
+      if [ ! -S "$v_socket" ]; then
+        echo "[2/6][err] gpu_runtime_service socket not ready: $v_socket" >&2
+        tail -n 120 "$service_log" || true
+        exit 1
       fi
-      sleep 1
+      service_idx=$((service_idx + 1))
     done
-    if [ ! -S "$GPU_SOCKET" ]; then
-      echo "[2/6][err] gpu_runtime_service socket not ready: $GPU_SOCKET" >&2
-      tail -n 120 "$GPU_SERVICE_LOG" || true
-      exit 1
+  else
+    if [ "$CSD_KEEP_SESSION" = "1" ]; then
+      mkdir -p "$CSD_SESSION_DIR" >/dev/null 2>&1 || true
+      if [ -f "$CSD_SESSION_GPU_LOG_FILE" ]; then
+        session_gpu_log="$(cat "$CSD_SESSION_GPU_LOG_FILE" 2>/dev/null || true)"
+        if [ -n "${session_gpu_log:-}" ]; then
+          # Ensure per-invocation log path points to the session log (symlink) for downstream parsers.
+          if [ "$GPU_SERVICE_LOG" != "$session_gpu_log" ]; then
+            ln -sf "$session_gpu_log" "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
+          fi
+          GPU_SERVICE_LOG="$session_gpu_log"
+        fi
+      else
+        echo "$GPU_SERVICE_LOG" >"$CSD_SESSION_GPU_LOG_FILE"
+      fi
+    fi
+
+    mkdir -p "$(dirname "$GPU_SERVICE_LOG")" >/dev/null 2>&1 || true
+    gpu_reuse=0
+    force_gpu_restart=0
+    if [ -n "${CSD_DEEPNN_SERVER_DIR:-}" ] || [ -n "${CSD_DEEPNN_EVAL_KEYS:-}" ] || \
+       [ -n "${WOP_GPU_CONCRETE_RUNNER:-}" ] || [ -n "${WOP_GPU_CONCRETE_PYTHON:-}" ]; then
+      # Concrete FunctionEval relies on env passed into gpu_runtime_service; do not reuse
+      # an existing service that may have been started without these variables.
+      force_gpu_restart=1
+    fi
+    if [ -n "${WOP_GPU_VARIANT_NAME:-}" ] || [ -n "${WOP_GPU_VARIANT_ID:-}" ]; then
+      force_gpu_restart=1
+    fi
+    if [ "$CSD_KEEP_SESSION" = "1" ] && [ -S "$GPU_SOCKET" ]; then
+      if pgrep -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1; then
+        gpu_reuse=1
+      fi
+    fi
+    if [ "$gpu_reuse" = "1" ] && [ "$force_gpu_restart" = "1" ]; then
+      gpu_reuse=0
+      log "  [SESSION] disable gpu_runtime_service reuse for env changes"
+    fi
+    if [ "$gpu_reuse" = "1" ]; then
+      log "  [SESSION] reuse gpu_runtime_service: $GPU_SOCKET"
+    else
+      sudo rm -f "$GPU_SOCKET" >/dev/null 2>&1 || true
+      sudo rm -f "$GPU_SERVICE_LOG" >/dev/null 2>&1 || true
+      sudo pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+      pkill -9 -f "[g]pu_runtime_service.*${GPU_SOCKET}" >/dev/null 2>&1 || true
+
+      gpu_keyset_for_service="$KEYSET"
+      if [ -n "${VARIANT_KEYSET0:-}" ]; then
+        gpu_keyset_for_service="$VARIANT_KEYSET0"
+      fi
+      if [ "$CSD_KEYSET_IN_FLASH" = "1" ]; then
+        export WOP_GPU_KEY_IMPORT="$KEYSET"
+        export WOP_GPU_KEY_EXPORT="$KEYSET"
+      else
+        export WOP_GPU_KEY_IMPORT="${WOP_GPU_KEY_IMPORT:-$gpu_keyset_for_service}"
+        export WOP_GPU_KEY_EXPORT="${WOP_GPU_KEY_EXPORT:-$gpu_keyset_for_service}"
+      fi
+      export WOP_GPU_VARIANT_NAME="${WOP_GPU_VARIANT_NAME:-}"
+      export WOP_GPU_VARIANT_ID="${WOP_GPU_VARIANT_ID:-}"
+      export WOP_GPU_FORCE_CPU_WOKS="$WOP_GPU_FORCE_CPU_WOKS_DEFAULT"
+      export WOP_GPU_CPU_THREADS="${WOP_GPU_CPU_THREADS:-16}"
+
+      "$GPU_SERVICE_BIN" "$GPU_SOCKET" > "$GPU_SERVICE_LOG" 2>&1 &
+      GPU_SERVICE_PID=$!
+
+      for _ in $(seq 1 60); do
+        if [ -S "$GPU_SOCKET" ]; then
+          break
+        fi
+        sleep 1
+      done
+      if [ ! -S "$GPU_SOCKET" ]; then
+        echo "[2/6][err] gpu_runtime_service socket not ready: $GPU_SOCKET" >&2
+        tail -n 120 "$GPU_SERVICE_LOG" || true
+        exit 1
+      fi
     fi
   fi
 else
@@ -698,6 +1153,9 @@ BACKEND_ARGS=(
   --keep-outputs
   --log-level INFO
 )
+if [ "$CSD_BACKEND_PREWARM" = "1" ]; then
+  BACKEND_ARGS+=(--prewarm)
+fi
 if [ "$ENGINE" = "cpu" ]; then
   BACKEND_ARGS+=(--cpu-runner "$CPU_RUNNER")
 elif [ "$ENGINE" = "gpu" ]; then
@@ -712,27 +1170,141 @@ else
   echo "[3/6][err] ENGINE must be cpu|gpu (got: $ENGINE)" >&2
   exit 1
 fi
+if [ -n "$CSD_VARIANTS_JSON" ] && [ -f "$CSD_VARIANTS_JSON" ]; then
+  BACKEND_ARGS+=(--variants-json "$CSD_VARIANTS_JSON")
+fi
 # Forward selected knobs to the backend even under sudo (sudo typically resets env).
 BACKEND_ENV=()
+if [ "$CSD_NO_FALLBACK" = "1" ]; then
+  BACKEND_ENV+=(CSD_NO_FALLBACK=1)
+fi
 if [ -n "${CSD_PRIVKS_IMPL:-}" ]; then
   BACKEND_ENV+=(CSD_PRIVKS_IMPL="$CSD_PRIVKS_IMPL")
+fi
+if [ -n "$CSD_VARIANTS_JSON" ]; then
+  BACKEND_ENV+=(CSD_VARIANTS_JSON="$CSD_VARIANTS_JSON")
+fi
+if [ -n "${CSD_FUNC_VARIANT_ID:-}" ]; then
+  BACKEND_ENV+=(CSD_FUNC_VARIANT_ID="$CSD_FUNC_VARIANT_ID")
+fi
+if [ -n "${CSD_SOFTMAX_VARIANT_ID:-}" ]; then
+  BACKEND_ENV+=(CSD_SOFTMAX_VARIANT_ID="$CSD_SOFTMAX_VARIANT_ID")
+fi
+if [ -n "${CSD_SOFTMAX_KSPBS_SPLIT:-}" ]; then
+  BACKEND_ENV+=(CSD_SOFTMAX_KSPBS_SPLIT="$CSD_SOFTMAX_KSPBS_SPLIT")
+fi
+if [ -n "${CSD_SOFTMAX_KSPBS_SPLIT_ALL_STAGES:-}" ]; then
+  BACKEND_ENV+=(CSD_SOFTMAX_KSPBS_SPLIT_ALL_STAGES="$CSD_SOFTMAX_KSPBS_SPLIT_ALL_STAGES")
+fi
+if [ -n "${CSD_DEEPNN_OFFLOAD_SOFTMAX_KSPBS_SPLIT:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_OFFLOAD_SOFTMAX_KSPBS_SPLIT="$CSD_DEEPNN_OFFLOAD_SOFTMAX_KSPBS_SPLIT")
+fi
+if [ -n "${CSD_PIPELINE_TRACE:-}" ]; then
+  BACKEND_ENV+=(CSD_PIPELINE_TRACE="$CSD_PIPELINE_TRACE")
+fi
+if [ -n "${CSD_PIPELINE_TRACE_OUT:-}" ]; then
+  BACKEND_ENV+=(CSD_PIPELINE_TRACE_OUT="$CSD_PIPELINE_TRACE_OUT")
+fi
+if [ -n "${WOP_GPU_KSPBS_SPLIT:-}" ]; then
+  BACKEND_ENV+=(WOP_GPU_KSPBS_SPLIT="$WOP_GPU_KSPBS_SPLIT")
+fi
+if [ -n "${WOP_GPU_KSPBS_SPLIT_ALL_STAGES:-}" ]; then
+  BACKEND_ENV+=(WOP_GPU_KSPBS_SPLIT_ALL_STAGES="$WOP_GPU_KSPBS_SPLIT_ALL_STAGES")
+fi
+if [ -n "${CSD_VARIANT_BY_FLAGS:-}" ]; then
+  BACKEND_ENV+=(CSD_VARIANT_BY_FLAGS="$CSD_VARIANT_BY_FLAGS")
+fi
+if [ -n "${CSD_DEEPNN_SERVER_DIR:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_SERVER_DIR="$CSD_DEEPNN_SERVER_DIR")
+fi
+if [ -n "${CSD_DEEPNN_EVAL_KEYS:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_EVAL_KEYS="$CSD_DEEPNN_EVAL_KEYS")
+fi
+if [ -n "${CSD_DEEPNN_FUNC_NAME:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_FUNC_NAME="$CSD_DEEPNN_FUNC_NAME")
+fi
+if [ -n "${CSD_DEEPNN_FHE_EXECUTOR:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_FHE_EXECUTOR="$CSD_DEEPNN_FHE_EXECUTOR")
+fi
+if [ -n "${CSD_DEEPNN_FHE_ADAPTER:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_FHE_ADAPTER="$CSD_DEEPNN_FHE_ADAPTER")
+fi
+if [ -n "${WOP_GPU_FHE_ADAPTER:-}" ]; then
+  BACKEND_ENV+=(WOP_GPU_FHE_ADAPTER="$WOP_GPU_FHE_ADAPTER")
+fi
+if [ -n "${CSD_DEEPNN_FHE_ADAPTER_PYTHON:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_FHE_ADAPTER_PYTHON="$CSD_DEEPNN_FHE_ADAPTER_PYTHON")
+fi
+if [ -n "${CSD_TLWE_STAGE_BYTES:-}" ]; then
+  BACKEND_ENV+=(CSD_TLWE_STAGE_BYTES="$CSD_TLWE_STAGE_BYTES")
+fi
+if [ -n "${CSD_DEEPNN_REQUIRE_GPU:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_REQUIRE_GPU="$CSD_DEEPNN_REQUIRE_GPU")
+fi
+if [ -n "${CSD_DEEPNN_CONCRETE_DUMP_RAW:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_CONCRETE_DUMP_RAW="$CSD_DEEPNN_CONCRETE_DUMP_RAW")
+fi
+if [ -n "${CSD_DEEPNN_CONCRETE_DUMP_RAW:-}" ] \
+  && [ -z "${CSD_DEEPNN_CONCRETE_DUMP_RAW_DIR:-}" ] \
+  && [ -n "${OUT_DIR:-}" ]; then
+  CSD_DEEPNN_CONCRETE_DUMP_RAW_DIR="$OUT_DIR"
+fi
+if [ -n "${CSD_DEEPNN_CONCRETE_DUMP_RAW_DIR:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_CONCRETE_DUMP_RAW_DIR="$CSD_DEEPNN_CONCRETE_DUMP_RAW_DIR")
+fi
+if [ -n "${CSD_DEEPNN_CONCRETE_HEADER_BYTES:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_CONCRETE_HEADER_BYTES="$CSD_DEEPNN_CONCRETE_HEADER_BYTES")
+fi
+if [ -n "${CSD_DEEPNN_CONCRETE_META:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_CONCRETE_META="$CSD_DEEPNN_CONCRETE_META")
+fi
+if [ -n "${CSD_DEEPNN_CONCRETE_META_OUT:-}" ]; then
+  BACKEND_ENV+=(CSD_DEEPNN_CONCRETE_META_OUT="$CSD_DEEPNN_CONCRETE_META_OUT")
 fi
 	for v in \
 	  CSD_FTL_EMU \
 	  CSD_FTL_PROFILE \
 	  CSD_FTL_PROFILE_NAME \
+	  CSD_FTL_SECSZ \
+	  CSD_FTL_SECS_PER_PG \
+	  CSD_FTL_PGSZ \
+	  CSD_FTL_PGS_PER_BLK \
+	  CSD_FTL_FLASHPGS_PER_BLK \
+	  CSD_FTL_BLKS_PER_PL \
+	  CSD_FTL_PLS_PER_LUN \
+	  CSD_FTL_LUNS_PER_CH \
+	  CSD_FTL_NCHS \
+	  CSD_FTL_PG_RD_LAT \
+	  CSD_FTL_PG_4KB_RD_LAT \
+	  CSD_FTL_PG_WR_LAT \
+	  CSD_FTL_BLK_ER_LAT \
+	  CSD_FTL_FW_RD_LAT \
+	  CSD_FTL_FW_4KB_RD_LAT \
+	  CSD_FTL_FW_WBUF_LAT0 \
+	  CSD_FTL_FW_WBUF_LAT1 \
 	  CSD_FTL_CHANNELS \
 	  CSD_FTL_PAGE_WORDS \
-  CSD_FTL_WINDOW_BYTES \
-  CSD_FTL_CYCLE_NS \
-  CSD_FTL_TLWE_BASE_CYCLES \
-  CSD_FTL_TLWE_MISS_PENALTY \
-  CSD_FTL_GLWE_BASE_CYCLES \
-  CSD_FTL_GLWE_MISS_PENALTY \
-  CSD_FTL_HIT_BONUS_CYCLES \
-  CSD_FTL_CONFLICT_CYCLES \
-  CSD_FTL_DELAY \
-  CSD_FTL_DELAY_SCALE \
+	  CSD_FTL_FLASH_PAGE_WORDS \
+	  CSD_FTL_FLASH_BLOCK_PAGES \
+	  CSD_FTL_FLASH_BLOCKS_PER_PLANE \
+	  CSD_FTL_FLASH_PLANES_PER_LUN \
+	  CSD_FTL_FLASH_LUNS_PER_CH \
+	  CSD_FTL_FLASH_READ_CYCLES \
+	  CSD_FTL_FLASH_PROG_CYCLES \
+	  CSD_FTL_FLASH_ERASE_CYCLES \
+	  CSD_FTL_WINDOW_BYTES \
+	  CSD_FTL_CYCLE_NS \
+	  CSD_FTL_TLWE_BASE_CYCLES \
+	  CSD_FTL_TLWE_MISS_PENALTY \
+	  CSD_FTL_GLWE_BASE_CYCLES \
+	  CSD_FTL_GLWE_MISS_PENALTY \
+	  CSD_FTL_HIT_BONUS_CYCLES \
+	  CSD_FTL_CONFLICT_CYCLES \
+	  CSD_FTL_GC_THRESHOLD \
+	  CSD_FTL_GC_HIGH_THRESHOLD \
+	  CSD_FTL_WAF_TARGET \
+	  CSD_FTL_DELAY \
+	  CSD_FTL_DELAY_SCALE \
 ; do
   if [ -n "${!v:-}" ]; then
     BACKEND_ENV+=("$v=${!v}")
@@ -742,6 +1314,14 @@ done
 backend_cfg_lines=()
 backend_cfg_lines+=("ENGINE=$ENGINE")
 backend_cfg_lines+=("KEYSET=$KEYSET")
+backend_cfg_lines+=("CSD_PIPELINE_TRACE=${CSD_PIPELINE_TRACE:-}")
+backend_cfg_lines+=("CSD_PIPELINE_TRACE_OUT=${CSD_PIPELINE_TRACE_OUT:-}")
+if [ -n "${CSD_BACKEND_PYTHON:-}" ]; then
+  backend_cfg_lines+=("CSD_BACKEND_PYTHON=$CSD_BACKEND_PYTHON")
+fi
+if [ -n "$CSD_VARIANTS_JSON" ]; then
+  backend_cfg_lines+=("CSD_VARIANTS_JSON=$CSD_VARIANTS_JSON")
+fi
 if [ "$ENGINE" = "cpu" ]; then
   backend_cfg_lines+=("CPU_RUNNER=$CPU_RUNNER")
 else
@@ -750,11 +1330,49 @@ else
   backend_cfg_lines+=("GPU_TIMEOUT=$GPU_TIMEOUT")
 fi
 for v in CSD_PRIVKS_IMPL \
+  CSD_BACKEND_PREWARM \
+  CSD_FUNC_VARIANT_ID \
+  CSD_VARIANT_BY_FLAGS \
+  CSD_DEEPNN_SERVER_DIR \
+  CSD_DEEPNN_EVAL_KEYS \
+  CSD_DEEPNN_FUNC_NAME \
+  CSD_TLWE_STAGE_BYTES \
+  CSD_DEEPNN_REQUIRE_GPU \
+  CSD_DEEPNN_CONCRETE_DUMP_RAW \
+  CSD_DEEPNN_CONCRETE_DUMP_RAW_DIR \
+  CSD_DEEPNN_CONCRETE_HEADER_BYTES \
+  CSD_DEEPNN_CONCRETE_META \
+  CSD_DEEPNN_CONCRETE_META_OUT \
   CSD_FTL_EMU \
   CSD_FTL_PROFILE \
   CSD_FTL_PROFILE_NAME \
+  CSD_FTL_SECSZ \
+  CSD_FTL_SECS_PER_PG \
+  CSD_FTL_PGSZ \
+  CSD_FTL_PGS_PER_BLK \
+  CSD_FTL_FLASHPGS_PER_BLK \
+  CSD_FTL_BLKS_PER_PL \
+  CSD_FTL_PLS_PER_LUN \
+  CSD_FTL_LUNS_PER_CH \
+  CSD_FTL_NCHS \
+  CSD_FTL_PG_RD_LAT \
+  CSD_FTL_PG_4KB_RD_LAT \
+  CSD_FTL_PG_WR_LAT \
+  CSD_FTL_BLK_ER_LAT \
+  CSD_FTL_FW_RD_LAT \
+  CSD_FTL_FW_4KB_RD_LAT \
+  CSD_FTL_FW_WBUF_LAT0 \
+  CSD_FTL_FW_WBUF_LAT1 \
   CSD_FTL_CHANNELS \
   CSD_FTL_PAGE_WORDS \
+  CSD_FTL_FLASH_PAGE_WORDS \
+  CSD_FTL_FLASH_BLOCK_PAGES \
+  CSD_FTL_FLASH_BLOCKS_PER_PLANE \
+  CSD_FTL_FLASH_PLANES_PER_LUN \
+  CSD_FTL_FLASH_LUNS_PER_CH \
+  CSD_FTL_FLASH_READ_CYCLES \
+  CSD_FTL_FLASH_PROG_CYCLES \
+  CSD_FTL_FLASH_ERASE_CYCLES \
   CSD_FTL_WINDOW_BYTES \
   CSD_FTL_CYCLE_NS \
   CSD_FTL_TLWE_BASE_CYCLES \
@@ -763,6 +1381,9 @@ for v in CSD_PRIVKS_IMPL \
   CSD_FTL_GLWE_MISS_PENALTY \
   CSD_FTL_HIT_BONUS_CYCLES \
   CSD_FTL_CONFLICT_CYCLES \
+  CSD_FTL_GC_THRESHOLD \
+  CSD_FTL_GC_HIGH_THRESHOLD \
+  CSD_FTL_WAF_TARGET \
   CSD_FTL_DELAY \
   CSD_FTL_DELAY_SCALE \
 ; do
@@ -792,7 +1413,8 @@ else
   rm -f "$BACKEND_SERVICE_LOG" >/dev/null 2>&1 || true
   : >"$BACKEND_SERVICE_LOG"
 
-  sudo env "${BACKEND_ENV[@]}" python3 "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" >"$BACKEND_SERVICE_LOG" 2>&1 &
+  BACKEND_PYTHON="${CSD_BACKEND_PYTHON:-python3}"
+  sudo env "${BACKEND_ENV[@]}" "$BACKEND_PYTHON" "$SCRIPT_DIR/csd_sw_backend.py" "${BACKEND_ARGS[@]}" >"$BACKEND_SERVICE_LOG" 2>&1 &
 
   for _ in $(seq 1 10); do
     if [ -S "$BACKEND_SOCKET" ]; then
@@ -860,6 +1482,11 @@ step "5/6" "Send vendor opcode 0xC0"
 MODE_VAL=${MODE:-1}
 FLAGS_VAL=${FLAGS:-0}
 EXTRA_VAL=${EXTRA_CYCLES:-0}
+if [ -n "${CSD_TLWE_STAGE_BYTES:-}" ] && [ "$MODE_VAL" = "3" ] && [ $((FLAGS_VAL & 0x04)) -ne 0 ]; then
+  if [ -z "${EXTRA_CYCLES:-}" ] || [ "${EXTRA_CYCLES:-0}" = "0" ]; then
+    EXTRA_VAL="$CSD_TLWE_STAGE_BYTES"
+  fi
+fi
 
 sync_backend_log() {
   if [ -z "${BACKEND_SERVICE_LOG:-}" ] || [ -z "${BACKEND_LOG_OFFSET:-}" ]; then
