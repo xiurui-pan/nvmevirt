@@ -5,10 +5,12 @@
 #include <linux/ktime.h>
 #include <linux/highmem.h>
 #include <linux/sched/clock.h>
+#include <linux/slab.h>
 
 #include "nvmev.h"
 #include "dma.h"
 #include "csd_engine.h"
+#include "prp_utils.h"
 
 #if (SUPPORTED_SSD_TYPE(CONV) || SUPPORTED_SSD_TYPE(ZNS))
 #include "ssd.h"
@@ -137,9 +139,6 @@ static unsigned int __do_perform_io(int sqid, int sq_entry)
 	return length;
 }
 
-static u64 paddr_list[513] = {
-	0,
-}; // Not using index 0 to make max index == num_prp
 static unsigned int __do_perform_io_using_dma(int sqid, int sq_entry)
 {
 	struct nvmev_submission_queue *sq = nvmev_vdev->sqes[sqid];
@@ -147,61 +146,39 @@ static unsigned int __do_perform_io_using_dma(int sqid, int sq_entry)
 	size_t offset;
 	size_t length, remaining;
 	int prp_offs = 0;
-	int prp2_offs = 0;
 	int num_prps = 0;
 	u64 paddr;
-	u64 *tmp_paddr_list = NULL;
+	u64 *paddr_list = NULL;
 	size_t io_size;
 	size_t mem_offs = 0;
-	bool is_memremap = false;
+	bool fallback_to_cpu = false;
+	int rc;
 
 	offset = __cmd_io_offset(cmd);
 	length = __cmd_io_size(cmd);
 	remaining = length;
 
-	memset(paddr_list, 0, sizeof(paddr_list));
-	/* Loop to get the PRP list */
-	while (remaining) {
-		io_size = 0;
-
-		prp_offs++;
-		if (prp_offs == 1) {
-			paddr_list[prp_offs] = cmd->prp1;
-		} else if (prp_offs == 2) {
-			paddr_list[prp_offs] = cmd->prp2;
-			if (remaining > PAGE_SIZE) {
-				if (pfn_valid(paddr_list[prp_offs] >> PAGE_SHIFT)) {
- 					tmp_paddr_list = kmap_atomic_pfn(PRP_PFN(paddr_list[prp_offs])) + 
-							(paddr_list[prp_offs] & PAGE_OFFSET_MASK);
- 				} else {
- 					tmp_paddr_list = memremap(paddr_list[prp_offs], PAGE_SIZE, MEMREMAP_WT);
- 					tmp_paddr_list += (paddr_list[prp_offs] & PAGE_OFFSET_MASK);
- 					is_memremap = true;
- 				}
-				paddr_list[prp_offs] = tmp_paddr_list[prp2_offs++];
-			}
-		} else {
-			paddr_list[prp_offs] = tmp_paddr_list[prp2_offs++];
-		}
-
-		io_size = min_t(size_t, remaining, PAGE_SIZE);
-
-		if (paddr_list[prp_offs] & PAGE_OFFSET_MASK) {
-			mem_offs = paddr_list[prp_offs] & PAGE_OFFSET_MASK;
-			if (io_size + mem_offs > PAGE_SIZE)
-				io_size = PAGE_SIZE - mem_offs;
-		}
-
-		remaining -= io_size;
+	paddr_list = kcalloc(NVMEV_MAX_PRP_ENTRIES + 1, sizeof(*paddr_list), GFP_KERNEL);
+	if (!paddr_list) {
+		NVMEV_ERROR("io_dma: PRP list alloc failed, fallback to memcpy path\n");
+		return __do_perform_io(sqid, sq_entry);
 	}
-	num_prps = prp_offs;
 
-	if (tmp_paddr_list != NULL && !is_memremap) {
- 		kunmap_atomic(tmp_paddr_list);
- 	} else if (tmp_paddr_list != NULL && is_memremap) {
- 		memunmap(tmp_paddr_list);
- 		is_memremap = false;
- 	}
+	rc = nvmev_prp_collect(paddr_list,
+			       NVMEV_MAX_PRP_ENTRIES,
+			       length,
+			       cmd->prp1,
+			       cmd->prp2,
+			       &num_prps);
+	if (rc) {
+		NVMEV_ERROR("io_dma: PRP parse failed rc=%d, fallback\n", rc);
+		fallback_to_cpu = true;
+	}
+
+	if (fallback_to_cpu) {
+		kfree(paddr_list);
+		return __do_perform_io(sqid, sq_entry);
+	}
 
 	remaining = length;
 	prp_offs = 1;
@@ -244,6 +221,7 @@ static unsigned int __do_perform_io_using_dma(int sqid, int sq_entry)
 		offset += io_size;
 	}
 
+	kfree(paddr_list);
 	return length;
 }
 

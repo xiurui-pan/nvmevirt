@@ -14,6 +14,9 @@
 #include <linux/highmem.h>
 
 #include "wop_host_ctrl.h"
+#include "wop_lifecycle.h"
+#include "wop_protocol.h"
+#include "prp_utils.h"
 
 #include "nvmev.h"
 #include "csd_engine.h"
@@ -37,17 +40,6 @@
 
 #define CSD_FLUSH_CYCLES          256u
 #define CSD_CYCLE_NS              5ULL    /* assume ~200 MHz fabric */
-
-/* TB/host_ctrl mirror (aligned with admin.c) */
-#define TB_DESC_BASE_ADDR         0x0020ULL
-#define TB_STATUS_BASE_ADDR       0x0040ULL
-#define TB_ENTRY_STRIDE_BYTES     0x00000020ULL
-#define TB_CTRL_CMD_ADDR          0x0000U
-#define TB_CTRL_DESC_PTR_LO_ADDR  0x0008U
-#define TB_CTRL_DESC_PTR_HI_ADDR  0x000CU
-#define WOP_STATUS_PENDING        0x00000001U
-#define WOP_STATUS_COMPLETE       0x00000002U
-#define WOP_STATUS_ERROR          0x80000000U
 
 #define CSD_CQ_ENTRY(cq, entry_id) (cq)->cq[CQ_ENTRY_TO_PAGE_NUM(entry_id)][CQ_ENTRY_TO_PAGE_OFFSET(entry_id)]
 
@@ -80,196 +72,6 @@ static bool csd_prepare_result(struct nvmev_dev *dev,
 static void csd_complete_vendor(struct nvmev_dev *dev,
 					int sqid, int cqid, int sq_entry,
 					u16 command_id, struct nvmev_result *ret);
-
-static void *csd_map_phys_page(u64 phys, bool *is_memremap)
-{
-	phys_addr_t phys_page = (phys_addr_t)(phys & ~((u64)PAGE_OFFSET_MASK));
-
-	if (pfn_valid(phys_page >> PAGE_SHIFT)) {
-		*is_memremap = false;
-		return kmap_atomic_pfn(PRP_PFN(phys_page));
-	}
-
-	*is_memremap = true;
-	return memremap(phys_page, PAGE_SIZE, MEMREMAP_WT);
-}
-
-static void csd_unmap_phys_page(void *page_base, bool is_memremap)
-{
-	if (!page_base)
-		return;
-	if (is_memremap)
-		memunmap(page_base);
-	else
-		kunmap_atomic(page_base);
-}
-
-static int csd_copy_from_prps(void *dst, size_t len, u64 prp1, u64 prp2)
-{
-	size_t remaining = len;
-	size_t dst_off = 0;
-	int prp_offs = 0;
-	int prp2_offs = 0;
-	u64 paddr = 0;
-	void *prp_list_page_base = NULL;
-	u64 *prp_list = NULL;
-	bool prp_list_is_memremap = false;
-
-	if (!dst || !len || !prp1)
-		return -EINVAL;
-
-	while (remaining) {
-		size_t io_size = min_t(size_t, remaining, PAGE_SIZE);
-		size_t mem_offs;
-		void *src_page_base;
-		bool src_is_memremap = false;
-
-		prp_offs++;
-		if (prp_offs == 1) {
-			paddr = prp1;
-		} else if (prp_offs == 2) {
-			paddr = prp2;
-			if (!paddr)
-				return -EINVAL;
-
-			/*
-			 * If more than one page remains after consuming PRP1, PRP2 points
-			 * to a PRP list page, whose first entry is the 2nd data page.
-			 */
-			if (remaining > PAGE_SIZE) {
-				size_t list_offs = paddr & PAGE_OFFSET_MASK;
-
-				prp_list_page_base = csd_map_phys_page(paddr, &prp_list_is_memremap);
-				if (!prp_list_page_base)
-					return -ENOMEM;
-
-				prp_list = (u64 *)((u8 *)prp_list_page_base + list_offs);
-				paddr = prp_list[prp2_offs++];
-			}
-		} else {
-			if (!prp_list)
-				return -EINVAL;
-			paddr = prp_list[prp2_offs++];
-		}
-
-		mem_offs = paddr & PAGE_OFFSET_MASK;
-		if (mem_offs && io_size + mem_offs > PAGE_SIZE)
-			io_size = PAGE_SIZE - mem_offs;
-
-		src_page_base = csd_map_phys_page(paddr, &src_is_memremap);
-		if (!src_page_base) {
-			csd_unmap_phys_page(prp_list_page_base, prp_list_is_memremap);
-			return -ENOMEM;
-		}
-
-		memcpy((u8 *)dst + dst_off, (u8 *)src_page_base + mem_offs, io_size);
-		csd_unmap_phys_page(src_page_base, src_is_memremap);
-
-		remaining -= io_size;
-		dst_off += io_size;
-	}
-
-	csd_unmap_phys_page(prp_list_page_base, prp_list_is_memremap);
-	return 0;
-}
-
-struct wop_descriptor_host {
-	__le16 cmd_id;
-	u8 mode;
-	u8 flags;
-	__le64 tlwe_src_addr;
-	__le64 glwe_dst_addr;
-	__le64 gpu_shared_addr;
-	__le16 tlwe_words;
-	__le16 glwe_words;
-} __packed;
-
-struct wop_result_status_host {
-	__le64 timestamp_ns;
-	__le64 latency_ns;
-	__le32 error_code;
-	__le32 status;
-	__le16 cmd_id;
-	__le16 reserved0;
-	__le32 reserved1;
-} __packed;
-
-/*
- * NOTE (RTL/TB alignment):
- * The WoP TB stores packed SystemVerilog structs directly into a 256-bit AXI word.
- * With tb_host_axi_mem_write_qwords(), qword[0] maps to bits [63:0] and qword[3] to
- * bits [255:192]. For packed SV structs, the first-declared field occupies MSBs.
- *
- * Therefore, we must pack/unpack descriptor/status qwords according to the SV bit
- * layout, not the native C struct byte layout.
- */
-static void wop_pack_status_qwords(u64 out_qwords[4],
-				   u16 cmd_id,
-				   u32 status,
-				   u32 error_code,
-				   u64 latency_ns,
-				   u64 timestamp_ns)
-{
-	out_qwords[0] = (u64)cmd_id << 48;
-	out_qwords[1] = ((u64)error_code << 32) | (u64)status;
-	out_qwords[2] = latency_ns;
-	out_qwords[3] = timestamp_ns;
-}
-
-static u32 wop_unpack_status_field(const u64 qwords[4])
-{
-	return (u32)(qwords[1] & 0xFFFFFFFFULL);
-}
-
-static u16 wop_unpack_status_cmd_id(const u64 qwords[4])
-{
-	return (u16)((qwords[0] >> 48) & 0xFFFF);
-}
-
-static void wop_pack_desc_qwords(u64 out_qwords[4],
-				 u16 cmd_id,
-				 u8 mode,
-				 u8 flags,
-				 u64 tlwe_src_addr,
-				 u64 glwe_dst_addr,
-				 u64 gpu_shared_addr,
-				 u16 tlwe_words,
-				 u16 glwe_words)
-{
-	u64 q0, q1, q2, q3;
-
-	/*
-	 * openssd_wop_desc_t packed layout (MSB->LSB):
-	 * [255:240] cmd_id
-	 * [239:238] mode
-	 * [237:232] reserved0
-	 * [231:168] tlwe_src_addr
-	 * [167:104] glwe_dst_addr
-	 * [103: 40] gpu_shared_addr
-	 * [ 39: 24] tlwe_words
-	 * [ 23:  8] glwe_words
-	 * [  7:  0] flags
-	 */
-	q0 = ((gpu_shared_addr & 0xFFFFFFULL) << 40) |
-	     ((u64)tlwe_words << 24) |
-	     ((u64)glwe_words << 8) |
-	     (u64)flags;
-
-	q1 = ((glwe_dst_addr & 0xFFFFFFULL) << 40) |
-	     ((gpu_shared_addr >> 24) & 0xFFFFFFFFFFULL);
-
-	q2 = ((tlwe_src_addr & 0xFFFFFFULL) << 40) |
-	     ((glwe_dst_addr >> 24) & 0xFFFFFFFFFFULL);
-
-	q3 = ((u64)cmd_id << 48) |
-	     ((u64)(mode & 0x3U) << 46) |
-	     ((tlwe_src_addr >> 24) & 0xFFFFFFFFFFULL);
-
-	out_qwords[0] = q0;
-	out_qwords[1] = q1;
-	out_qwords[2] = q2;
-	out_qwords[3] = q3;
-}
 
 int nvmev_csd_init(struct nvmev_dev *dev)
 {
@@ -484,9 +286,8 @@ static void csd_worker(struct work_struct *work)
 		u64 status_addr = TB_STATUS_BASE_ADDR + (u64)slot * TB_ENTRY_STRIDE_BYTES;
 		u64 desc_qwords[4] = {0};
 		u64 status_q[4] = {0};
-		u32 base_cmd;
-		u32 cdw12;
-		int rc;
+			u32 cdw12;
+			int rc;
 		size_t bounce_sz;
 		bool can_use_prp2_memmap = false;
 		bool can_use_slot_memmap = false;
@@ -557,7 +358,7 @@ static void csd_worker(struct work_struct *work)
 				goto complete;
 			}
 
-			rc = csd_copy_from_prps(stage, tlwe_stage_bytes, prp1_orig, prp2_orig);
+				rc = nvmev_prp_copy_from_prps(stage, tlwe_stage_bytes, prp1_orig, prp2_orig);
 			memunmap(stage);
 
 			if (rc) {
@@ -659,35 +460,41 @@ static void csd_worker(struct work_struct *work)
 		NVMEV_INFO("CSD host_ctrl async desc cmd=0x%04x mode=%u tlwe=%u glwe=%u",
 			   job->cmd.common.command_id, mode, tlwe_words, glwe_words);
 
-		rc = wop_host_ctrl_mem_write(dev->host_ctrl, desc_addr, desc_qwords);
-		if (rc) {
-			NVMEV_ERROR("CSD host_ctrl mem_write(desc) failed rc=%d\n", rc);
-			goto complete;
-		}
+			rc = wop_host_ctrl_mem_write(dev->host_ctrl, desc_addr, desc_qwords);
+			if (rc) {
+				NVMEV_ERROR("CSD host_ctrl mem_write(desc) failed rc=%d\n", rc);
+				goto complete;
+			}
 
-		base_cmd = (u32)job->cmd.common.command_id |
-			((u32)(mode & 0x3U) << WOP_CTRL_CMD_MODE_SHIFT);
-		wop_host_ctrl_axil_write(dev->host_ctrl,
-					 TB_CTRL_DESC_PTR_LO_ADDR,
-					 (u32)(desc_addr & 0xFFFFFFFFU), 0xF);
-		wop_host_ctrl_axil_write(dev->host_ctrl,
-					 TB_CTRL_DESC_PTR_HI_ADDR,
-					 (u32)((desc_addr >> 32) & 0xFFFFFFFFU), 0xF);
-		wop_host_ctrl_axil_write(dev->host_ctrl,
-					 TB_CTRL_CMD_ADDR,
-					 base_cmd | WOP_CTRL_CMD_DOORBELL_MASK,
-					 0xF);
+			/* pending status */
+			wop_pack_status_qwords(status_q,
+					       job->cmd.common.command_id,
+					       WOP_STATUS_PENDING,
+					       0,
+					       0,
+					       0,
+					       0,
+					       0);
+			rc = wop_host_ctrl_mem_write(dev->host_ctrl, status_addr, status_q);
+			if (rc) {
+				NVMEV_ERROR("CSD host_ctrl mem_write(status_pending) failed rc=%d\n", rc);
+				goto complete;
+			}
 
-		/* pending status */
-		wop_pack_status_qwords(status_q,
-				       job->cmd.common.command_id,
-				       WOP_STATUS_PENDING,
-				       0,
-				       0,
-				       0);
-		rc = wop_host_ctrl_mem_write(dev->host_ctrl, status_addr, status_q);
-		if (rc)
-			NVMEV_ERROR("CSD host_ctrl mem_write(status_pending) failed rc=%d\n", rc);
+			rc = wop_ctrl_program_desc_ptr(dev->host_ctrl, desc_addr);
+			if (rc) {
+				NVMEV_ERROR("CSD host_ctrl program desc ptr failed rc=%d\n", rc);
+				goto complete;
+			}
+
+			rc = wop_ctrl_ring_doorbell(dev->host_ctrl,
+						    job->cmd.common.command_id,
+						    mode & 0x3U,
+						    true);
+			if (rc) {
+				NVMEV_ERROR("CSD host_ctrl ring doorbell failed rc=%d\n", rc);
+				goto complete;
+			}
 
 		/*
 		 * Keep the NVMe completion fast (do not wait on TB runtime),
@@ -698,48 +505,30 @@ static void csd_worker(struct work_struct *work)
 				    job->cmd.common.command_id, &ret);
 
 			{
-					/* CPU fallback (WOP_GPU_FORCE_CPU_WOKS=1) can take >20s; keep the poll long enough to avoid false timeouts. */
-					unsigned long deadline = jiffies + msecs_to_jiffies(300000);
-				u16 cmd_id = job->cmd.common.command_id;
-				u32 status = WOP_STATUS_PENDING;
-				u16 status_cmd_id = 0;
+				struct wop_result_status_cpu tb_status = {0};
 
-				while (true) {
-					rc = wop_host_ctrl_mem_read(dev->host_ctrl, status_addr, status_q);
-					if (rc) {
-						NVMEV_ERROR("CSD host_ctrl mem_read(status) failed rc=%d\n", rc);
-						break;
-					}
-
-					status = wop_unpack_status_field(status_q);
-					status_cmd_id = wop_unpack_status_cmd_id(status_q);
-
-					if (status != WOP_STATUS_PENDING && status != 0)
-						break;
-
-					if (time_after(jiffies, deadline)) {
-						NVMEV_ERROR("CSD host_ctrl status poll timeout cmd=0x%04x slot=%u last_status=0x%08x\n",
-							    cmd_id, slot, status);
-						break;
-					}
-
-					usleep_range(1000, 2000);
-				}
-
-				if (status != WOP_STATUS_PENDING && status != 0) {
-					if (status_cmd_id != cmd_id) {
-						NVMEV_INFO("CSD host_ctrl status cmd_id mismatch: expect=0x%04x got=0x%04x (status=0x%08x)\n",
-							   cmd_id, status_cmd_id, status);
-					}
-
-					rc = wop_host_ctrl_axil_write(dev->host_ctrl,
-								      TB_CTRL_CMD_ADDR,
-								      base_cmd | WOP_CTRL_CMD_ACK_MASK,
-								      0xF);
+				/*
+				 * CPU fallback (WOP_GPU_FORCE_CPU_WOKS=1) can take >20s;
+				 * keep poll budget long enough to avoid false timeouts.
+				 */
+				rc = wop_wait_terminal_status(dev->host_ctrl,
+							      status_addr,
+							      job->cmd.common.command_id,
+							      300000,
+							      &tb_status);
+				if (rc == -ETIMEDOUT) {
+					NVMEV_ERROR("CSD host_ctrl status poll timeout cmd=0x%04x slot=%u\n",
+						    job->cmd.common.command_id, slot);
+				} else if (rc) {
+					NVMEV_ERROR("CSD host_ctrl status poll failed rc=%d cmd=0x%04x slot=%u\n",
+						    rc, job->cmd.common.command_id, slot);
+				} else {
+					rc = wop_ctrl_send_ack(dev->host_ctrl,
+							       job->cmd.common.command_id,
+							       mode & 0x3U,
+							       true);
 					if (rc)
-						NVMEV_ERROR("CSD host_ctrl axil_write(ACK) failed rc=%d\n", rc);
-					else
-						wop_host_ctrl_notify_cmd(dev->host_ctrl, "ack", cmd_id, mode & 0x3U);
+						NVMEV_ERROR("CSD host_ctrl send ACK failed rc=%d\n", rc);
 				}
 			}
 
