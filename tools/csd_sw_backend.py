@@ -31,15 +31,43 @@ import sys
 import time
 import zipfile
 import tempfile
-from dataclasses import asdict, dataclass, is_dataclass, replace
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 import threading
 from typing import Dict, List, Optional, Set, Tuple
 
 # Centralized gpu_runtime_service UNIX-socket IPC helper.
+from csd_backend_args import parse_backend_args
+from csd_backend_types import Descriptor, VariantSpec, read_keyset_meta as _read_keyset_meta
+from csd_concrete_payload import (
+    CONCRETE_VALUE_HEADER_BYTES,
+    concrete_entries_for_kind as _concrete_entries_for_kind,
+    concrete_lwe_info as _concrete_lwe_info,
+    extract_concrete_raw_lwe as _extract_concrete_raw_lwe,
+    pack_concrete_payload as _pack_concrete_payload,
+    pick_concrete_circuit as _pick_concrete_circuit,
+    read_concrete_specs as _read_concrete_specs,
+    unpack_concrete_payload as _unpack_concrete_payload,
+)
 from csd_gpu_ipc import Descriptor as GpuIpcDescriptor
 from csd_gpu_ipc import GpuServiceResult as GpuIpcResult
 from csd_gpu_ipc import run_gpu_service as run_gpu_service_ipc
+from csd_tb_mem import TbMemStore
+from csd_protocol import (
+    TB_CTRL_CMD_ADDR,
+    TB_DESC_BASE_ADDR,
+    TB_ENTRY_STRIDE_BYTES,
+    TB_STATUS_BASE_ADDR,
+    WOP_CTRL_CMD_ACK_MASK,
+    WOP_CTRL_CMD_DOORBELL_MASK,
+    WOP_CTRL_CMD_MODE_SHIFT,
+    WOP_DESC_RING_CAPACITY,
+    WOP_STATUS_COMPLETE,
+    WOP_STATUS_ERROR,
+    WOP_STATUS_PENDING,
+    pack_status_qwords,
+    unpack_desc_qwords,
+)
 
 # Optional Step5 (PrivKS) software implementation (M6).
 _HAVE_PRIVKS_STEP4 = False
@@ -76,22 +104,6 @@ except Exception:
     FtlEmu = None  # type: ignore[assignment]
     FtlEmuConfig = None  # type: ignore[assignment]
 
-# Mirror RTL/TB addresses
-TB_DESC_BASE_ADDR = 0x0020
-TB_STATUS_BASE_ADDR = 0x0040
-TB_ENTRY_STRIDE_BYTES = 0x20
-TB_CTRL_CMD_ADDR = 0x0000
-TB_CTRL_DESC_PTR_LO_ADDR = 0x0008
-TB_CTRL_DESC_PTR_HI_ADDR = 0x000C
-
-WOP_CTRL_CMD_MODE_SHIFT = 16
-WOP_CTRL_CMD_DOORBELL_MASK = 0x8000_0000
-WOP_CTRL_CMD_ACK_MASK = 0x4000_0000
-
-WOP_STATUS_PENDING = 0x0000_0001
-WOP_STATUS_COMPLETE = 0x0000_0002
-WOP_STATUS_ERROR = 0x8000_0000
-
 WORD_BYTES = 8  # torus64
 PREMOD_WORD_BYTES = 4  # int32 (preModSwitch output)
 # NOTE: nvmevirt packs flags into cdw11[7:2], so avoid bits [1:0].
@@ -123,11 +135,6 @@ FLAG_BE_KS_ON_BACKEND = FLAG_BACKEND_SPLIT
 VARIANT_FLAG_SHIFT = 2
 VARIANT_FLAG_MASK = 0x1C
 
-CONCRETE_PAYLOAD_MAGIC = b"CSDCML01"
-CONCRETE_PAYLOAD_VERSION = 1
-CONCRETE_VALUE_HEADER_BYTES = 64
-
-
 def _env_enabled(name: str, default: str = "0") -> bool:
     value = str(os.environ.get(name, default))
     return value not in ("0", "", "false", "False")
@@ -145,205 +152,8 @@ def _pad_payload(payload: bytes, target_bytes: int) -> bytes:
         return payload[:target_bytes]
     return payload + (b"\x00" * (target_bytes - len(payload)))
 
-def _qwords_to_bytes(qwords: List[int]) -> bytes:
-    return b"".join(struct.pack("<Q", q & 0xFFFF_FFFF_FFFF_FFFF) for q in qwords)
-
-
-def _bytes_to_qwords(buf: bytes) -> List[int]:
-    assert len(buf) % 8 == 0
-    return list(struct.unpack("<" + "Q" * (len(buf) // 8), buf))
-
-
-def _pack_concrete_payload(chunks: List[bytes]) -> bytes:
-    count = len(chunks)
-    header = struct.pack("<8sII", CONCRETE_PAYLOAD_MAGIC, CONCRETE_PAYLOAD_VERSION, count)
-    sizes = struct.pack("<" + "I" * count, *[len(c) for c in chunks]) if count else b""
-    return header + sizes + b"".join(chunks)
-
-
-def _unpack_concrete_payload(payload: bytes) -> List[bytes]:
-    if len(payload) < 16:
-        raise RuntimeError("concrete payload too short")
-    magic, version, count = struct.unpack_from("<8sII", payload, 0)
-    if magic != CONCRETE_PAYLOAD_MAGIC:
-        raise RuntimeError(f"concrete payload magic mismatch: {magic!r}")
-    if int(version) != int(CONCRETE_PAYLOAD_VERSION):
-        raise RuntimeError(f"concrete payload version mismatch: {version}")
-    offset = 16
-    sizes: Tuple[int, ...] = ()
-    if count:
-        sizes = struct.unpack_from("<" + "I" * count, payload, offset)
-        offset += 4 * count
-    chunks: List[bytes] = []
-    for size in sizes:
-        end = offset + int(size)
-        if end > len(payload):
-            raise RuntimeError("concrete payload length mismatch")
-        chunks.append(payload[offset:end])
-        offset = end
-    return chunks
-
-
-def _read_concrete_specs(server_zip: Path) -> dict:
-    with zipfile.ZipFile(server_zip) as zf:
-        if "client.specs.json" not in zf.namelist():
-            raise RuntimeError("client.specs.json missing in server.zip")
-        return json.loads(zf.read("client.specs.json"))
-
-
-def _pick_concrete_circuit(specs: dict, func_name: str | None) -> dict:
-    circuits = specs.get("circuits", [])
-    if not circuits:
-        raise RuntimeError("no circuits in client specs")
-    if func_name:
-        for circuit in circuits:
-            if circuit.get("name") == func_name:
-                return circuit
-        raise RuntimeError(f"function not found in client specs: {func_name}")
-    return circuits[0]
-
-
-def _concrete_entries_for_kind(circuit: dict, kind: str) -> List[dict]:
-    if kind == "input":
-        return list(circuit.get("inputs", []))
-    if kind == "output":
-        return list(circuit.get("outputs", []))
-    raise RuntimeError(f"unknown concrete kind: {kind}")
-
-
-def _concrete_lwe_info(entry: dict) -> Tuple[int, str]:
-    type_info = entry.get("typeInfo", {})
-    if "lweCiphertext" not in type_info:
-        raise RuntimeError("entry is not lweCiphertext")
-    lwe = type_info["lweCiphertext"]
-    lwe_dim = int(lwe["encryption"]["lweDimension"])
-    compression = str(lwe.get("compression", "none"))
-    return lwe_dim, compression
-
-
-def _extract_concrete_raw_lwe(chunk: bytes, lwe_dim: int, header_bytes: int) -> bytes:
-    raw_bytes = (int(lwe_dim) + 1) * WORD_BYTES
-    end = header_bytes + raw_bytes
-    if end > len(chunk):
-        raise RuntimeError("concrete chunk too short for raw LWE")
-    return chunk[header_bytes:end]
-
-
-@dataclass
-class Descriptor:
-    cmd_id: int
-    mode: int
-    flags: int
-    tlwe_src_addr: int
-    glwe_dst_addr: int
-    gpu_shared_addr: int
-    tlwe_words: int
-    glwe_words: int
-
 
 GpuServiceResult = GpuIpcResult
-
-
-_MAGIC = b"WOPKEY\x00\x00"
-_HEADER_FMT_V1 = "<8s" + "I" * 13 + "Q" * 8 + "I" * 11  # 168 bytes
-_HEADER_FMT_V2 = "<8s" + "I" * 14 + "Q" * 8 + "I" * 11  # 172 bytes (adds glwe_dimension)
-_HEADER_PREFIX = struct.Struct("<8sI")
-_HEADER_MAX_SIZE = max(struct.calcsize(_HEADER_FMT_V1), struct.calcsize(_HEADER_FMT_V2))
-
-
-@dataclass(frozen=True)
-class KeysetMeta:
-    n_lvl0: int
-    n_lvl1: int
-    n_lvl2: int
-    glwe_dimension: int
-
-
-def _read_keyset_meta(path: Path) -> KeysetMeta:
-    with Path(path).resolve().open("rb") as f:
-        raw = f.read(_HEADER_MAX_SIZE)
-    if len(raw) < _HEADER_PREFIX.size:
-        raise RuntimeError(f"keyset header too short: {path} ({len(raw)} bytes)")
-    magic, version = _HEADER_PREFIX.unpack_from(raw)
-    if magic != _MAGIC:
-        raise RuntimeError(f"keyset magic mismatch: {path} (got={magic!r})")
-    if version == 1:
-        fmt = _HEADER_FMT_V1
-    elif version == 2:
-        fmt = _HEADER_FMT_V2
-    else:
-        raise RuntimeError(f"unsupported keyset version: {version}")
-    header_size = struct.calcsize(fmt)
-    if len(raw) < header_size:
-        raise RuntimeError(f"keyset header too short: {path} ({len(raw)} bytes, need {header_size})")
-
-    vals = struct.unpack_from(fmt, raw)
-    u32_count = 12 if version == 1 else 13
-    u32 = vals[2 : 2 + u32_count]
-    if version == 1:
-        (
-            _flags,
-            n_lvl0,
-            n_lvl1,
-            n_lvl2,
-            _ell_lvl2,
-            _ks_length_lvl21,
-            _ks_basebit_lvl21,
-            _kslength_lvl10,
-            _ksbasebit_lvl10,
-            _kslength_lvl10_gpbs,
-            _ksbasebit_lvl10_gpbs,
-            _reserved32,
-        ) = u32
-        glwe_dimension = 1
-    else:
-        (
-            _flags,
-            n_lvl0,
-            n_lvl1,
-            n_lvl2,
-            glwe_dimension,
-            _ell_lvl2,
-            _ks_length_lvl21,
-            _ks_basebit_lvl21,
-            _kslength_lvl10,
-            _ksbasebit_lvl10,
-            _kslength_lvl10_gpbs,
-            _ksbasebit_lvl10_gpbs,
-            _reserved32,
-        ) = u32
-    return KeysetMeta(
-        n_lvl0=int(n_lvl0),
-        n_lvl1=int(n_lvl1),
-        n_lvl2=int(n_lvl2),
-        glwe_dimension=int(glwe_dimension),
-    )
-
-
-@dataclass(frozen=True)
-class VariantSpec:
-    variant_id: int
-    name: str
-    keyset: Path
-    cpu_runner: Path
-    gpu_socket: str
-    gpu_timeout: int
-    n_lvl0: int
-    n_lvl1: int
-    n_lvl2: int
-    glwe_dimension: int
-
-    @property
-    def tlwe_words_lvl0(self) -> int:
-        return int(self.n_lvl0) + 1
-
-    @property
-    def vp_words(self) -> int:
-        return (int(self.n_lvl1) + 1) * 20
-
-    @property
-    def cb_step4_words(self) -> int:
-        return int(self.n_lvl2) + 1
 
 
 class CsdBackend:
@@ -363,8 +173,7 @@ class CsdBackend:
         # Host_ctrl "TB" memory is 4x u64 qwords per address (32B).
         # IMPORTANT: Values are stored as qwords in the same order/layout
         # as nvmevirt's wop_pack_{desc,status}_qwords() (SV packed layout).
-        self.tb_mem: Dict[int, bytes] = {}
-        self.tb_mem_lock = threading.Lock()
+        self.tb_store = TbMemStore()
         self.slot_cmd_id: Dict[int, int] = {}
         self._ring_lock = threading.Lock()
         self._ring_busy_mask = 0  # bit[i]=1 => slot i busy (released by ACK)
@@ -478,6 +287,7 @@ class CsdBackend:
     def _init_variants(self, variants_json: str) -> None:
         path = Path(variants_json).expanduser() if variants_json else None
         if not path or not path.exists():
+            meta = _read_keyset_meta(self.keyset)
             self._variant_default = VariantSpec(
                 variant_id=0,
                 name="default",
@@ -485,10 +295,10 @@ class CsdBackend:
                 cpu_runner=self.cpu_runner,
                 gpu_socket=self.gpu_socket,
                 gpu_timeout=int(self.gpu_timeout),
-                n_lvl0=_read_keyset_meta(self.keyset).n_lvl0,
-                n_lvl1=_read_keyset_meta(self.keyset).n_lvl1,
-                n_lvl2=_read_keyset_meta(self.keyset).n_lvl2,
-                glwe_dimension=_read_keyset_meta(self.keyset).glwe_dimension,
+                n_lvl0=meta.n_lvl0,
+                n_lvl1=meta.n_lvl1,
+                n_lvl2=meta.n_lvl2,
+                glwe_dimension=meta.glwe_dimension,
             )
             return
 
@@ -1134,14 +944,10 @@ class CsdBackend:
         )
 
     def _tb_write_qwords(self, addr: int, qwords: List[int]) -> None:
-        buf = _qwords_to_bytes(qwords).ljust(32, b"\x00")
-        with self.tb_mem_lock:
-            self.tb_mem[addr] = buf
+        self.tb_store.write_qwords(addr, qwords)
 
     def _tb_read_qwords(self, addr: int) -> List[int]:
-        with self.tb_mem_lock:
-            buf = self.tb_mem.get(addr, b"\x00" * 32)
-        return _bytes_to_qwords(buf.ljust(32, b"\x00"))
+        return self.tb_store.read_qwords(addr)
 
     # --- JSON protocol handlers ---
     def handle_ping(self) -> dict:
@@ -1192,7 +998,7 @@ class CsdBackend:
         return {"status": "ok"}
 
     def _slot_from_cmd_id(self, cmd_id: int) -> int:
-        return int(cmd_id) & 0xF  # ring capacity 16
+        return int(cmd_id) & int(WOP_DESC_RING_CAPACITY - 1)
 
     def _try_accept_doorbell(self, cmd_id: int, mode: int) -> bool:
         slot = self._slot_from_cmd_id(cmd_id)
@@ -1207,12 +1013,13 @@ class CsdBackend:
                 )
                 # Best-effort: flip the status to ERROR so pollers won't hang forever.
                 status_addr = TB_STATUS_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
-                status_qwords = [
-                    (int(cmd_id) & 0xFFFF) << 48,
-                    ((0x4442_0000 | (int(slot) & 0xFFFF)) << 32) | int(WOP_STATUS_ERROR),
-                    0,
-                    int(time.time() * 1e9),
-                ]
+                status_qwords = pack_status_qwords(
+                    cmd_id=int(cmd_id),
+                    status=int(WOP_STATUS_ERROR),
+                    error_code=(0x4442_0000 | (int(slot) & 0xFFFF)),
+                    latency_ns=0,
+                    timestamp_ns=int(time.time() * 1e9),
+                )
                 self._tb_write_qwords(status_addr, status_qwords)
                 return False
             self._ring_busy_mask |= 1 << slot
@@ -1229,14 +1036,33 @@ class CsdBackend:
         slot = self._slot_from_cmd_id(cmd_id)
         with self._ring_lock:
             was_busy = (self._ring_busy_mask >> slot) & 0x1
+            expected_cmd = self.slot_cmd_id.get(slot)
+            if not was_busy:
+                logging.warning(
+                    "[DESC_RING][ACK_IGNORED] host_ack while idle: cmd_id=%d slot=%d mode=%d",
+                    int(cmd_id),
+                    int(slot),
+                    int(mode),
+                )
+                return
+
+            if expected_cmd is not None and int(expected_cmd) != int(cmd_id):
+                logging.warning(
+                    "[DESC_RING][ACK_IGNORED] host_ack cmd mismatch: got=%d expected=%d slot=%d mode=%d",
+                    int(cmd_id),
+                    int(expected_cmd),
+                    int(slot),
+                    int(mode),
+                )
+                return
+
             self._ring_busy_mask &= ~(1 << slot)
             self._ring_release_count += 1
             logging.info(
-                "[DESC_RING][RELEASE] host_ack cmd_id=%d slot=%d mode=%d was_busy=%d busy_mask=0x%04x release=%d",
+                "[DESC_RING][RELEASE] host_ack cmd_id=%d slot=%d mode=%d busy_mask=0x%04x release=%d",
                 int(cmd_id),
                 int(slot),
                 int(mode),
-                int(was_busy),
                 int(self._ring_busy_mask & 0xFFFF),
                 int(self._ring_release_count),
             )
@@ -1252,38 +1078,17 @@ class CsdBackend:
         if q0 == 0 and q1 == 0 and q2 == 0 and q3 == 0:
             return None
 
-        # Match nvmevirt wop_pack_desc_qwords() SV packed layout:
-        # q0: gpu_shared_addr[23:0] @ [63:40], tlwe_words @ [39:24], glwe_words @ [23:8], flags @ [7:0]
-        # q1: glwe_dst_addr[23:0] @ [63:40], gpu_shared_addr[63:24] @ [39:0]
-        # q2: tlwe_src_addr[23:0] @ [63:40], glwe_dst_addr[63:24] @ [39:0]
-        # q3: cmd_id @ [63:48], mode @ [47:46], tlwe_src_addr[63:24] @ [39:0]
-        cmd_id = (q3 >> 48) & 0xFFFF
-        mode = (q3 >> 46) & 0x3
-        flags = q0 & 0xFF
-        glwe_words = (q0 >> 8) & 0xFFFF
-        tlwe_words = (q0 >> 24) & 0xFFFF
-
-        gpu_shared_low24 = (q0 >> 40) & 0xFFFFFF
-        gpu_shared_high40 = q1 & 0xFFFFFFFFFF
-        gpu_shared_addr = gpu_shared_low24 | (gpu_shared_high40 << 24)
-
-        glwe_low24 = (q1 >> 40) & 0xFFFFFF
-        glwe_high40 = q2 & 0xFFFFFFFFFF
-        glwe_dst_addr = glwe_low24 | (glwe_high40 << 24)
-
-        tlwe_low24 = (q2 >> 40) & 0xFFFFFF
-        tlwe_high40 = q3 & 0xFFFFFFFFFF
-        tlwe_src_addr = tlwe_low24 | (tlwe_high40 << 24)
+        parsed = unpack_desc_qwords((q0, q1, q2, q3))
 
         return Descriptor(
-            cmd_id=int(cmd_id),
-            mode=int(mode),
-            flags=int(flags),
-            tlwe_src_addr=int(tlwe_src_addr),
-            glwe_dst_addr=int(glwe_dst_addr),
-            gpu_shared_addr=int(gpu_shared_addr),
-            tlwe_words=int(tlwe_words),
-            glwe_words=int(glwe_words),
+            cmd_id=int(parsed.cmd_id),
+            mode=int(parsed.mode),
+            flags=int(parsed.flags),
+            tlwe_src_addr=int(parsed.tlwe_src_addr),
+            glwe_dst_addr=int(parsed.glwe_dst_addr),
+            gpu_shared_addr=int(parsed.gpu_shared_addr),
+            tlwe_words=int(parsed.tlwe_words),
+            glwe_words=int(parsed.glwe_words),
         )
 
     def _run_cpu_reference(
@@ -2239,12 +2044,13 @@ class CsdBackend:
 
         # Mark PENDING immediately so nvmevirt can poll (SV packed status qwords).
         status_addr = TB_STATUS_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
-        pending_qwords = [
-            (cmd_id & 0xFFFF) << 48,
-            int(WOP_STATUS_PENDING) & 0xFFFF_FFFF,
-            0,
-            int(time.time() * 1e9),
-        ]
+        pending_qwords = pack_status_qwords(
+            cmd_id=int(cmd_id),
+            status=int(WOP_STATUS_PENDING),
+            error_code=0,
+            latency_ns=0,
+            timestamp_ns=int(time.time() * 1e9),
+        )
         self._tb_write_qwords(status_addr, pending_qwords)
         t_start = time.monotonic_ns()
         t_in_end = -1
@@ -2623,12 +2429,15 @@ class CsdBackend:
 
             reserved0 = int(ftl_tlwe_pages) & 0xFFFF
             reserved1 = (((int(ftl_ch_mask) & 0xFFFF) << 16) | (int(ftl_glwe_pages) & 0xFFFF)) & 0xFFFFFFFF
-            status_qwords = [
-                ((int(desc.cmd_id) & 0xFFFF) << 48) | ((reserved0 & 0xFFFF) << 32) | (reserved1 & 0xFFFFFFFF),
-                ((int(error_code) & 0xFFFF_FFFF) << 32) | (int(status_word) & 0xFFFF_FFFF),
-                int(reported_latency_ns) & 0xFFFF_FFFF_FFFF_FFFF,
-                int(time.time() * 1e9) & 0xFFFF_FFFF_FFFF_FFFF,
-            ]
+            status_qwords = pack_status_qwords(
+                cmd_id=int(desc.cmd_id),
+                status=int(status_word),
+                error_code=int(error_code),
+                latency_ns=int(reported_latency_ns),
+                timestamp_ns=int(time.time() * 1e9),
+                reserved0=int(reserved0),
+                reserved1=int(reserved1),
+            )
             self._tb_write_qwords(status_addr, status_qwords)
             logging.info(
                 "engine=%s cmd=%d mode=%d tlwe=%d glwe=%d latency_ns=%d golden_mismatch=%d status=0x%08x",
@@ -2655,12 +2464,13 @@ class CsdBackend:
             )
         except Exception as exc:  # noqa: BLE001
             logging.exception("doorbell cmd_id=%d failed: %s", cmd_id, exc)
-            status_qwords = [
-                (int(desc.cmd_id) & 0xFFFF) << 48,
-                (1 << 32) | int(WOP_STATUS_ERROR),
-                0,
-                int(time.time() * 1e9),
-            ]
+            status_qwords = pack_status_qwords(
+                cmd_id=int(desc.cmd_id),
+                status=int(WOP_STATUS_ERROR),
+                error_code=1,
+                latency_ns=0,
+                timestamp_ns=int(time.time() * 1e9),
+            )
             self._tb_write_qwords(status_addr, status_qwords)
             if desc is not None:
                 if t_out_end < 0:
@@ -2746,64 +2556,9 @@ class CsdBackend:
                 break
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="nvmevirt CSD software backend")
-    parser.add_argument(
-        "--socket",
-        default="/tmp/wop_host_ctrl.sock",
-        help="Unix socket path (must match nvmev host_ctrl_socket_path)",
-    )
-    parser.add_argument(
-        "--keyset",
-        default="../hpu_fpga_fin/tmp_assets/wop_keyset.bin",
-        help="TFHE keyset file",
-    )
-    parser.add_argument(
-        "--engine",
-        choices=["cpu", "gpu"],
-        default="cpu",
-        help="Computation engine: cpu=cpu_reference_runner, gpu=gpu_runtime_service (default: cpu)",
-    )
-    parser.add_argument(
-        "--cpu-runner",
-        default="../hpu_fpga_fin/sw/gpu_runtime_service/build/cpu_reference_runner",
-        help="cpu_reference_runner binary",
-    )
-    parser.add_argument(
-        "--gpu-socket",
-        default=os.environ.get("WOP_GPU_RUNTIME_SOCKET", "/tmp/wop_gpu_runtime.sock"),
-        help="gpu_runtime_service socket path (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--gpu-timeout",
-        type=int,
-        default=120,
-        help="Timeout seconds for gpu_runtime_service request (default: 120)",
-    )
-    parser.add_argument(
-        "--runner-timeout",
-        type=int,
-        default=120,
-        help="timeout seconds for cpu_reference_runner",
-    )
-    parser.add_argument("--prewarm", action="store_true", help="precompute key caches on startup")
-    parser.add_argument("--keep-temp", action="store_true", help="keep temp TLWE file")
-    parser.add_argument("--keep-outputs", action="store_true", help="keep GLWE outputs in /tmp")
-    parser.add_argument(
-        "--variants-json",
-        default=os.environ.get(
-            "CSD_VARIANTS_JSON",
-            os.environ.get("CSD_BACKEND_VARIANTS_JSON", ""),
-        ),
-        help="Optional variants.json for multi-variant keysets (default: $CSD_VARIANTS_JSON)",
-    )
-    parser.add_argument("--log-level", default="INFO", help="logging level")
-    return parser.parse_args()
-
-
 def main() -> int:
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    args = parse_args()
+    args = parse_backend_args()
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",

@@ -18,16 +18,27 @@ import time
 from dataclasses import dataclass
 from typing import Iterable, List, Optional
 
-CTRL_CMD_ADDR = 0x000
-CTRL_DESC_PTR_LO_ADDR = 0x008
-CTRL_DESC_PTR_HI_ADDR = 0x00C
+from csd_protocol import (
+    TB_CTRL_CMD_ADDR,
+    TB_CTRL_DESC_PTR_HI_ADDR,
+    TB_CTRL_DESC_PTR_LO_ADDR,
+    TB_DESC_BASE_ADDR,
+    TB_ENTRY_STRIDE_BYTES,
+    TB_RING_CTRL_ADDR,
+    TB_STATUS_BASE_ADDR,
+    WOP_STATUS_COMPLETE,
+    WOP_STATUS_PENDING,
+    pack_desc_qwords,
+    pack_status_qwords,
+    unpack_status_qwords,
+)
 
-RING_CTRL_ADDR = 0x0000
-DESC_BASE_ADDR = 0x0020
-STATUS_BASE_ADDR = 0x0040
-
-WOP_STATUS_PENDING = 0x0000_0001
-WOP_STATUS_COMPLETE = 0x0000_0002
+CTRL_CMD_ADDR = TB_CTRL_CMD_ADDR
+CTRL_DESC_PTR_LO_ADDR = TB_CTRL_DESC_PTR_LO_ADDR
+CTRL_DESC_PTR_HI_ADDR = TB_CTRL_DESC_PTR_HI_ADDR
+RING_CTRL_ADDR = TB_RING_CTRL_ADDR
+DESC_BASE_ADDR = TB_DESC_BASE_ADDR
+STATUS_BASE_ADDR = TB_STATUS_BASE_ADDR
 
 WOP_FLAG_GPU_WOKS = 0x01
 WOP_FLAG_FORCE_STEP5 = 0x80
@@ -52,48 +63,43 @@ def _pack_descriptor(cmd_id: int,
                      tlwe_words: int,
                      glwe_words: int,
                      flags: int) -> int:
-    value = 0
-    value = (value << 16) | (cmd_id & 0xFFFF)
-    value = (value << 2) | (mode_bits & 0x3)
-    value = (value << 14)
-    value = (value << 64) | (tlwe_addr & 0xFFFF_FFFF_FFFF_FFFF)
-    value = (value << 64) | (glwe_addr & 0xFFFF_FFFF_FFFF_FFFF)
-    value = (value << 64) | (shared_addr & 0xFFFF_FFFF_FFFF_FFFF)
-    value = (value << 16) | (tlwe_words & 0xFFFF)
-    value = (value << 8) | (glwe_words & 0xFF)
-    value = (value << 8) | (flags & 0xFF)
-    return value
+    return _join_qwords(
+        pack_desc_qwords(
+            cmd_id=int(cmd_id),
+            mode=int(mode_bits),
+            flags=int(flags),
+            tlwe_src_addr=int(tlwe_addr),
+            glwe_dst_addr=int(glwe_addr),
+            gpu_shared_addr=int(shared_addr),
+            tlwe_words=int(tlwe_words),
+            glwe_words=int(glwe_words),
+        )
+    )
 
 
 def _pack_result_status(cmd_id: int, status_code: int) -> int:
-    value = 0
-    value = (value << 64)  # timestamp placeholder
-    value = (value << 64)  # latency placeholder
-    value = (value << 32)  # error_code
-    value = (value << 32) | (status_code & 0xFFFF_FFFF)
-    value = (value << 16) | (cmd_id & 0xFFFF)
-    value = (value << 16)  # reserved0
-    value = (value << 32)  # reserved1
-    return value
+    return _join_qwords(
+        pack_status_qwords(
+            cmd_id=int(cmd_id),
+            status=int(status_code),
+            error_code=0,
+            latency_ns=0,
+            timestamp_ns=0,
+        )
+    )
 
 
 def _unpack_result_status(value: int) -> dict:
-    tmp = int(value)
-    result = {}
-    result["reserved1"] = tmp & 0xFFFF_FFFF
-    tmp >>= 32
-    result["reserved0"] = tmp & 0xFFFF
-    tmp >>= 16
-    result["cmd_id"] = tmp & 0xFFFF
-    tmp >>= 16
-    result["status"] = tmp & 0xFFFF_FFFF
-    tmp >>= 32
-    result["error_code"] = tmp & 0xFFFF_FFFF
-    tmp >>= 32
-    result["latency_ns"] = tmp & 0xFFFF_FFFF_FFFF_FFFF
-    tmp >>= 64
-    result["timestamp_ns"] = tmp & 0xFFFF_FFFF_FFFF_FFFF
-    return result
+    status = unpack_status_qwords(_split_qwords(int(value)))
+    return {
+        "reserved1": int(status.reserved1),
+        "reserved0": int(status.reserved0),
+        "cmd_id": int(status.cmd_id),
+        "status": int(status.status),
+        "error_code": int(status.error_code),
+        "latency_ns": int(status.latency_ns),
+        "timestamp_ns": int(status.timestamp_ns),
+    }
 
 
 @dataclass
@@ -269,8 +275,10 @@ class HostControlBridge:
                           timeout_s: float = 30.0,
                           poll_interval: float = 0.01) -> dict:
         slot = self.ring.slot(desc.cmd_id)
-        desc_addr = DESC_BASE_ADDR + slot * 0x20
-        status_addr = desc.status_addr if desc.status_addr is not None else STATUS_BASE_ADDR + slot * 0x20
+        desc_addr = DESC_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
+        status_addr = (
+            desc.status_addr if desc.status_addr is not None else STATUS_BASE_ADDR + slot * TB_ENTRY_STRIDE_BYTES
+        )
 
         self.ring.mark_busy(desc.cmd_id)
         self.client.mem_write_qwords(RING_CTRL_ADDR, _split_qwords(self.ring.to_value()))
@@ -330,4 +338,3 @@ def maybe_create_bridge() -> Optional[HostControlBridge]:
                              ring_capacity=ring_capacity,
                              connect_timeout=timeout,
                              retry_interval=retry)
-
