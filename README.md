@@ -35,6 +35,12 @@ Future work will wire vendor-specific commands (0xC0+) to the bridge so that NVM
     ./tools/csd_e2e_smoke.sh /dev/nvme3n1
   ```
   It reloads the module, starts the software backend, sends opcode 0xC0 (tlwe_words=513, glwe_words=2049 by default), saves GLWE to OUT_GLWE, optional golden compare, tails dmesg, and cleans up.
+- Regression matrix (protocol/strict/soak):
+  ```bash
+  TLWE_FILE=/path/to/tlwe.bin DEV=/dev/nvme3n1 DRY_RUN=0 \
+    ./tools/csd_regression_matrix.sh
+  ```
+  Use `SOAK_ITERS=<N>` for long-run loops and `DRY_RUN=1` to print planned commands only.
 - Runtime override: `profile_overrides="rd=2000,rt=630,rtail=80000,wd=2000,wt=1200,wtail=13000,units=8,shift=12"` lets you tune delay/time/trailing and io_unit geometry without rebuilding. Overrides apply after `profile_name`.
 
 Helpers:
